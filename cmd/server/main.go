@@ -14,11 +14,13 @@ import (
 	"os"
 	"os/signal"
 	"path/filepath"
+	"sync"
 	"syscall"
 	"time"
 
 	"github.com/linguo2625469/workbuddy2api-panel/internal/auth"
 	"github.com/linguo2625469/workbuddy2api-panel/internal/credithist"
+	"github.com/linguo2625469/workbuddy2api-panel/internal/custom"
 	"github.com/linguo2625469/workbuddy2api-panel/internal/livecfg"
 	"github.com/linguo2625469/workbuddy2api-panel/internal/panel"
 	"github.com/linguo2625469/workbuddy2api-panel/internal/pool"
@@ -170,6 +172,18 @@ func main() {
 		log.Printf("trae provider 已禁用（upstream.providers.trae.enabled=false）")
 	}
 	dispatcher := upstream.NewDispatcher(upstream.NewWBClient(up), traeClient)
+
+	// 自定义模型连接：独立注册表（原子快照）+ 运行态 + 出站客户端。
+	// 与账号池完全解耦：没有签到/积分/realm，模型名固定 custom:<名称>。
+	customReg, err := custom.NewRegistry(cfg.CustomProviders)
+	if err != nil {
+		log.Fatalf("custom_providers: %v", err)
+	}
+	customState := custom.NewRuntimeState(custom.NewRuntimeStatePath(cfg.StateFile))
+	customClient := custom.NewClient()
+	if n := len(cfg.CustomProviders); n > 0 {
+		log.Printf("[custom] 已加载 %d 个自定义连接（%d 个模型）", n, len(customReg.Snapshot().Models()))
+	}
 
 	// 积分保底的「收费」兜底判据：接上游模型目录的积分倍率表。本地实测台账无观测
 	// 时用它判收费——否则「没学过」恒等于「放行」，高价新模型会把触底号一笔打穿
@@ -333,17 +347,63 @@ func main() {
 	// 有界（2000 条）+ TTL（24h），随进程生命周期。
 	userMsgCache := session.NewUserMessageCache(2000, 24*time.Hour)
 
+	// 自定义连接：进程内快照（保存时更新）。避免每次面板 GET 都 Load 一遍配置
+	//（Load 会重新读取人格文件并打日志）。
+	var customMu sync.RWMutex
+	currentCustom := append([]custom.Provider(nil), cfg.CustomProviders...)
+	setCustomProviders := func(list []custom.Provider) {
+		customMu.Lock()
+		currentCustom = append([]custom.Provider(nil), list...)
+		customMu.Unlock()
+	}
+	currentCustomProviders := func() []custom.Provider {
+		customMu.RLock()
+		defer customMu.RUnlock()
+		return append([]custom.Provider(nil), currentCustom...)
+	}
+	// 保存自定义连接：整体替换 custom_providers → 复用 saveConfig（校验/原子写/热应用）
+	// → 重新 Load 并用新配置重建 registry 快照（下一次请求立即生效）。
+	saveCustomProviders := func(providers []custom.Provider) ([]string, error) {
+		// 先归一化再落盘：ID / kind / 超时 / 密钥 id 等派生字段必须持久化，
+		// 否则每次 Load 都会重新生成随机 ID，面板列表与运行态（冷却）对不上。
+		norm, err := custom.Normalize(providers)
+		if err != nil {
+			return nil, err
+		}
+		raw, err := json.Marshal(map[string]any{"custom_providers": norm})
+		if err != nil {
+			return nil, err
+		}
+		if _, err := saveConfig(raw, *cfgPath, live, p, up, sch); err != nil {
+			return nil, err
+		}
+		newCfg, err := Load(*cfgPath)
+		if err != nil {
+			return nil, err
+		}
+		if err := customReg.Replace(newCfg.CustomProviders); err != nil {
+			return nil, err
+		}
+		setCustomProviders(newCfg.CustomProviders)
+		return []string{}, nil
+	}
+
 	pn := panel.New(panel.Config{
-		Pool:        p,
-		Usage:       rec,
-		RequestLog:  requestLog,
-		Upstream:    up,
-		Dispatcher:  dispatcher,
-		Scheduler:   sch,
-		AuthDir:     cfg.AuthDir,
-		APIKey:      cfg.APIKey,
-		RedisMode:   redisMode,
-		StickyCount: sessCount,
+		Pool:            p,
+		Usage:           rec,
+		RequestLog:      requestLog,
+		Upstream:        up,
+		Dispatcher:      dispatcher,
+		Custom:          customReg,
+		CustomState:     customState,
+		CustomClient:    customClient,
+		CustomProviders: currentCustomProviders,
+		SaveCustom:      saveCustomProviders,
+		Scheduler:       sch,
+		AuthDir:         cfg.AuthDir,
+		APIKey:          cfg.APIKey,
+		RedisMode:       redisMode,
+		StickyCount:     sessCount,
 		// 粘性会话管理（面板「粘性会话」视图）：枚举 + 批量解绑。
 		// 只在粘性路由启用时注入（sessRouter != nil），否则面板 501 且前端隐藏入口。
 		StickySessions: func() []panel.StickySession {
@@ -380,8 +440,8 @@ func main() {
 			}
 			return sessRouter.UnbindMany(keys), nil
 		},
-		Version:     appVersion,
-		Live:        live,
+		Version: appVersion,
+		Live:    live,
 		// Trae 网页登录的 OAuth host 覆盖（面板落盘凭证前换 token / 查账号信息用）。
 		TraeApiHost: traeApiHost,
 		// 模型上限探测数据（scripts/probe_max_tokens.py --panel-out 写入）：
@@ -389,10 +449,25 @@ func main() {
 		ProbeFile:  stateSibling(cfg.StateFile, "output_probes.json"),
 		ConfigPath: *cfgPath,
 		LoadConfig: func() (any, error) {
-			return Load(*cfgPath)
+			c, err := Load(*cfgPath)
+			if err != nil {
+				return nil, err
+			}
+			return maskCustomKeys(c), nil
 		},
 		SaveConfig: func(raw []byte) ([]string, error) {
-			return saveConfig(raw, *cfgPath, live, p, up, sch)
+			restart, err := saveConfig(raw, *cfgPath, live, p, up, sch)
+			if err != nil {
+				return restart, err
+			}
+			// 配置页也可能整体改到 custom_providers（API/手工 JSON）：一并热重建注册表。
+			if c, lerr := Load(*cfgPath); lerr == nil {
+				if rerr := customReg.Replace(c.CustomProviders); rerr != nil {
+					log.Printf("WARN: 自定义模型注册表热更新失败（保留旧快照）: %v", rerr)
+				}
+				setCustomProviders(c.CustomProviders)
+			}
+			return restart, nil
 		},
 		// 积分历史账本（只读展示；写入由上面的余额观察者完成）。
 		CreditHistory: creditHist,
@@ -410,10 +485,13 @@ func main() {
 		Pool:             p,
 		Upstream:         up,
 		Dispatcher:       dispatcher,
+		Custom:           customReg,
+		CustomState:      customState,
+		CustomClient:     customClient,
 		TraeWorkDisabled: traeWorkDisabled,
 		APIKey:           cfg.APIKey,
 		Session:          sessRouter,
-		UserMessages:      userMsgCache,
+		UserMessages:     userMsgCache,
 		StickyCount:      sessCount,
 		RedisMode:        redisMode,
 		SoftCooldown:     cfg.SoftRateDur,
@@ -556,6 +634,40 @@ func panelListenPath(listen string) string {
 		}
 	}
 	return listen
+}
+
+// maskCustomKeys 把配置回显里的自定义密钥打码（只留末 4 位）。
+// 面板「配置」页与「模型与档位」的自定义区共用同一份配置，必须两处一致掩码；
+// 保存时"••••xxxx"视为未修改（见 panel/custom.go）。
+func maskCustomKeys(v any) any {
+	raw, err := json.Marshal(v)
+	if err != nil {
+		return v
+	}
+	var m map[string]any
+	if json.Unmarshal(raw, &m) != nil {
+		return v
+	}
+	arr, _ := m["custom_providers"].([]any)
+	for _, item := range arr {
+		pm, _ := item.(map[string]any)
+		auth, _ := pm["auth"].(map[string]any)
+		keys, _ := auth["keys"].([]any)
+		for _, k := range keys {
+			km, _ := k.(map[string]any)
+			if s, ok := km["value"].(string); ok && s != "" {
+				km["value"] = maskSecret(s)
+			}
+		}
+	}
+	return m
+}
+
+func maskSecret(s string) string {
+	if len(s) <= 4 {
+		return "••••"
+	}
+	return "••••" + s[len(s)-4:]
 }
 
 // saveConfig 面板保存配置：校验 → 落盘 → 热应用 → 返回需重启的字段列表。
@@ -734,4 +846,3 @@ func mergedJSON(m map[string]any) []byte {
 	}
 	return b
 }
-

@@ -18,6 +18,7 @@ import (
 	"time"
 
 	"github.com/linguo2625469/workbuddy2api-panel/internal/auth"
+	"github.com/linguo2625469/workbuddy2api-panel/internal/custom"
 	"github.com/linguo2625469/workbuddy2api-panel/internal/httpauth"
 	"github.com/linguo2625469/workbuddy2api-panel/internal/livecfg"
 	"github.com/linguo2625469/workbuddy2api-panel/internal/logfmt"
@@ -102,6 +103,13 @@ type Config struct {
 
 	// RequestLog 请求指标与脱敏 JSONL 归档（可选；nil = 不记录）。
 	RequestLog *reqlog.Recorder
+
+	// Custom 自定义模型连接注册表（可选；nil = 只服务 wb/trae）。
+	Custom *custom.Registry
+	// CustomState 自定义连接的运行态（密钥冷却 / 测试 / 发现缓存）。
+	CustomState *custom.RuntimeState
+	// CustomClient 自定义上游出站客户端。
+	CustomClient *custom.Client
 
 	// RecordClientInfo 是否在请求日志里记录调用来源（客户端 IP / User-Agent）。
 	// 来自 logging.request_client_info（缺省 true）；关闭时 reqlog 事件的来源字段
@@ -582,6 +590,8 @@ func (h *Handler) modelList() []map[string]any {
 			}
 		}
 	}
+	// 自定义模型名单：直接读 registry（无上游调用、不需要账号）。
+	out = append(out, h.customModelList()...)
 	return out
 }
 
@@ -886,7 +896,10 @@ func (h *Handler) chatCore(w http.ResponseWriter, r *http.Request, body []byte, 
 	// 11102 后进入模型级负缓存）时，改用同 provider 的另一域再选一次。
 	// 显式 wb:cn: / wb:global: 是用户的明确意图，永不回退；也绝不跨 provider 借号
 	// （模型名、计费与上游协议都不同，默默替用户换 provider 是错的）。
-	crossRealm := !realmExplicit && h.cfg.Pool.CrossDomainFallback()
+	crossRealm := false
+	if h.cfg.Pool != nil {
+		crossRealm = !realmExplicit && h.cfg.Pool.CrossDomainFallback()
+	}
 
 	// 请求级统计：出口即打一行表格日志（任何路径都会走到）。
 	st := newChatStat(time.Now(), body, peek.Stream)
@@ -921,6 +934,13 @@ func (h *Handler) chatCore(w http.ResponseWriter, r *http.Request, body []byte, 
 		}
 	}
 
+	// 自定义模型：走独立通道（不选号、不占账号、不进窄池）。
+	// 位置在人格门锁之后、选号之前：命中激活词仍短路；自定义请求永不触碰 pool。
+	if provider == auth.ProviderCustom {
+		h.serveCustom(w, r, realm, bareModel, peek.Stream, body, rawBody, proto, st)
+		return
+	}
+
 	tried := map[auth.AccountKey]bool{}
 	var lastErr error
 	// modelBlock 记录本次是否因「模型级冷却」而选不到号（下方 acct==nil 分支填充）。
@@ -942,16 +962,16 @@ func (h *Handler) chatCore(w http.ResponseWriter, r *http.Request, body []byte, 
 	if sessKey != "" {
 		stickySessKey = string(provider) + "|" + sessKey
 
-	// 会话维度入统计/归档：粘性键（provider|sessKey）与标题（首条 user 文本）
-	// 供面板「粘性会话」聚合展示；无会话键请求保持空（不参与聚合）。
-	st.sessionKey = stickySessKey
-	// 缓存"最后一条 user 消息"（进程内、不落盘）：面板粘性 tab 展示最近一问。
-	// body 是 chat 形状（responses 已转换），在人格改写前取——改写会动消息内容。
-	if h.cfg.UserMessages != nil && stickySessKey != "" {
-		if msg := session.LastUserMessage(body); msg != "" {
-			h.cfg.UserMessages.Set(stickySessKey, msg)
+		// 会话维度入统计/归档：粘性键（provider|sessKey）与标题（首条 user 文本）
+		// 供面板「粘性会话」聚合展示；无会话键请求保持空（不参与聚合）。
+		st.sessionKey = stickySessKey
+		// 缓存"最后一条 user 消息"（进程内、不落盘）：面板粘性 tab 展示最近一问。
+		// body 是 chat 形状（responses 已转换），在人格改写前取——改写会动消息内容。
+		if h.cfg.UserMessages != nil && stickySessKey != "" {
+			if msg := session.LastUserMessage(body); msg != "" {
+				h.cfg.UserMessages.Set(stickySessKey, msg)
+			}
 		}
-	}
 
 	}
 	var stickyKey auth.AccountKey

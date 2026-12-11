@@ -13,6 +13,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/linguo2625469/workbuddy2api-panel/internal/custom"
 	"github.com/linguo2625469/workbuddy2api-panel/internal/pool"
 	"github.com/linguo2625469/workbuddy2api-panel/internal/prompt"
 )
@@ -195,6 +196,12 @@ type Config struct {
 		Hidden []string `json:"hidden"`
 	} `json:"models"`
 
+	// CustomProviders 自定义模型连接（本地模型 / 厂商 coding 套餐）。
+	// 与账号池完全独立：没有签到、积分、realm 语义；模型名固定 custom:<模型名称>，
+	// 模型名称全局唯一、模型 ID 允许重复（出站改写为 ID）。
+	// 保存配置即热生效（registry 快照替换，无需重启）。
+	CustomProviders []custom.Provider `json:"custom_providers"`
+
 	Prompt struct {
 		// Mode passthrough（默认）= 透传客户端原始 system（降级重试仍会切到 Degraded）；
 		// custom = 网关用自有系统提示词替换客户端 system/developer；
@@ -254,13 +261,13 @@ type Config struct {
 	Pool struct {
 		// Strategy 按地区独立的账号池调度策略（cn=domestic / global=international）。
 		// 缺省两域都 weighted_random（现状零回归）。可选 round_robin / sequential_exhaust。
-		Strategy     pool.RegionStrategies   `json:"strategy"`
-		AccountOrder pool.RegionAccountOrder `json:"account_order,omitempty"`
-		MaxInFlight        int    `json:"max_in_flight"`        // 单账号最大在途请求数，0 = 不限
-		MaxInFlightGlobal  int    `json:"max_in_flight_global"` // global 域单账号在途上限（WAF 风控紧域压低并发），0 = 回落默认 2
-		BreakerThreshold   int    `json:"breaker_threshold"`    // 连续失败次数触发熔断，默认 3
-		BreakerCooldown    string `json:"breaker_cooldown"`     // 基础熔断时长，默认 "30m"
-		BreakerCooldownMax string `json:"breaker_cooldown_max"` // 指数退避封顶，默认 "6h"
+		Strategy           pool.RegionStrategies   `json:"strategy"`
+		AccountOrder       pool.RegionAccountOrder `json:"account_order,omitempty"`
+		MaxInFlight        int                     `json:"max_in_flight"`        // 单账号最大在途请求数，0 = 不限
+		MaxInFlightGlobal  int                     `json:"max_in_flight_global"` // global 域单账号在途上限（WAF 风控紧域压低并发），0 = 回落默认 2
+		BreakerThreshold   int                     `json:"breaker_threshold"`    // 连续失败次数触发熔断，默认 3
+		BreakerCooldown    string                  `json:"breaker_cooldown"`     // 基础熔断时长，默认 "30m"
+		BreakerCooldownMax string                  `json:"breaker_cooldown_max"` // 指数退避封顶，默认 "6h"
 		// 连败降权（issue #114）：ErrClient/传输层这类「不罚号」失败连续计数，达阈
 		// 临时出池。与冷却/熔断并存取更长者不叠加。默认 5 次 / 10m。
 		DegradeThreshold   int     `json:"degrade_threshold"`    // 连败次数触发降权，默认 5
@@ -594,6 +601,15 @@ func (c *Config) normalize() error {
 		default:
 			return fmt.Errorf("upstream.providers: 未知 provider %q（仅支持 workbuddy / trae）", name)
 		}
+	}
+	// 自定义模型连接：补齐默认值并校验（模型名称全局唯一、base_url/协议/密钥形态）。
+	// 与启动共用同一套逻辑，面板保存失败即 400、不落盘。
+	if len(c.CustomProviders) > 0 {
+		norm, err := custom.Normalize(c.CustomProviders)
+		if err != nil {
+			return err
+		}
+		c.CustomProviders = norm
 	}
 	if c.Panel.PackageDetailLimit <= 0 {
 		c.Panel.PackageDetailLimit = 5

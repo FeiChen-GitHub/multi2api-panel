@@ -27,6 +27,9 @@ type Provider string
 const (
 	ProviderWorkBuddy Provider = "workbuddy"
 	ProviderTrae      Provider = "trae"
+	// ProviderCustom 自定义模型接入（本地模型 / 厂商 coding 套餐）。
+	// 凭证与账号池无关：custom 连接只有 base_url + 密钥，不落 auth 文件。
+	ProviderCustom Provider = "custom"
 )
 
 // AccountKey 池内账号主键：本项目自生成的 UUIDv4，与上游 uid 解耦。

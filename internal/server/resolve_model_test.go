@@ -22,6 +22,10 @@ func TestResolveModelTable(t *testing.T) {
 		{"trae:glm-5.3", auth.ProviderTrae, "cn", "glm-5.3"},
 		{"trae:cn:auto", auth.ProviderTrae, "cn", "auto"},
 		{"trae:global:xxx", auth.ProviderTrae, "global", "xxx"},
+		// 自定义模型：realm 固定 custom，名称取整串（不剥 realm 段）。
+		{"custom:glm-4.6", auth.ProviderCustom, "custom", "glm-4.6"},
+		{"custom:qwen3:32b", auth.ProviderCustom, "custom", "qwen3:32b"},
+		{"custom:cn:foo", auth.ProviderCustom, "custom", "cn:foo"},
 	}
 	for _, tc := range cases {
 		p, realm, bare, err := resolveModel(tc.in)
@@ -44,6 +48,7 @@ func TestResolveModelRequiresProvider(t *testing.T) {
 		"foo:bar",         // 未知 provider
 		"wb:",             // 空模型名
 		"trae:cn:",        // 空模型名
+		"custom:",         // 空自定义模型名
 	} {
 		if _, _, _, err := resolveModel(in); !errors.Is(err, ErrProviderRequired) {
 			t.Errorf("%s: err = %v, want ErrProviderRequired", in, err)

@@ -50,4 +50,13 @@ func TestNormalizeHiddenModels(t *testing.T) {
 			t.Errorf("odd prefix: missing %q in %v", want, got)
 		}
 	}
+
+	// custom: 前缀保留完整 id（不展开成 cn/global）
+	got = NormalizeHiddenModels([]string{"  custom:glm-4.6  "})
+	if _, ok := got["custom:glm-4.6"]; !ok {
+		t.Errorf("custom prefix: missing exact key in %v", got)
+	}
+	if len(got) != 1 {
+		t.Errorf("custom prefix: got %d entries %v, want 1", len(got), got)
+	}
 }

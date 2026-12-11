@@ -18,6 +18,8 @@ func providerAlias(seg string) (auth.Provider, bool) {
 		return auth.ProviderWorkBuddy, true
 	case "trae":
 		return auth.ProviderTrae, true
+	case "custom":
+		return auth.ProviderCustom, true
 	default:
 		return "", false
 	}
@@ -51,6 +53,14 @@ func resolveModelDetail(model string) (provider auth.Provider, realm, bare strin
 		return "", "", "", false, fmt.Errorf("%w: unknown provider %q", ErrProviderRequired, model[:idx])
 	}
 	provider, rest := p, model[idx+1:]
+	// 自定义模型：`custom:<模型名称>`，名称取整串——不解析 realm 段
+	// （custom:qwen3:32b 的名称就是 qwen3:32b；custom:cn:foo 不会命中 foo）。
+	if provider == auth.ProviderCustom {
+		if rest == "" {
+			return "", "", "", false, fmt.Errorf("%w: empty model name", ErrProviderRequired)
+		}
+		return provider, "custom", rest, false, nil
+	}
 	realm = "cn"
 	if i := strings.IndexByte(rest, ':'); i >= 0 {
 		if seg := rest[:i]; seg == "cn" || seg == "global" {

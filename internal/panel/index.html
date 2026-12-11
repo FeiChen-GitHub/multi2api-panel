@@ -786,12 +786,21 @@ legend { font-size: 12px; color: var(--ink-3); font-weight: 600; padding-bottom:
 
     <!-- 模型与档位 -->
     <section class="view" id="view-models" hidden>
+      <div class="box" id="customBox" hidden>
+        <header>
+          <h3>自定义上游 <span class="hint">本地模型 / 厂商 coding 套餐 · 保存即生效</span></h3>
+          <span class="grow"></span>
+          <span class="note" id="customNote"></span>
+        </header>
+        <div class="pad" id="customCards"></div>
+      </div>
       <div class="box">
         <header>
           <h3>模型能力 <span class="hint">max_tokens bug已修复目前可以正常透传最大输出,但是官方返回的最大输出仅为参考，不保证完全正确
           </span></h3>
           <span class="grow"></span>
           <span class="note" id="mdNote">实时查询上游</span>
+          <button class="xs" id="btnAddCustom">+ 自定义模型</button>
           <button class="xs" id="btnModels">重新获取</button>
         </header>
         <div class="fbar" id="mdFilter">
@@ -1426,6 +1435,46 @@ legend { font-size: 12px; color: var(--ink-3); font-weight: 600; padding-bottom:
       <span class="grow"></span>
       <button id="btnRemarkClose">关闭</button>
       <button class="primary" id="btnRemarkSave">保存</button>
+    </footer>
+  </div>
+</div>
+
+<!-- 自定义模型：API 地址 / Key / 协议 / 模型名称+ID -->
+<div class="veil" id="customVeil">
+  <div class="dlg" style="width:760px">
+    <header>
+      <h3 id="customDlgTitle">添加自定义模型</h3>
+      <div class="hint">模型名称全局唯一（对外地址 custom:名称）；模型 ID 是发给上游的真实名，可以重复。</div>
+    </header>
+    <div class="body">
+      <div class="grid2">
+        <label class="fld"><span class="lb">API 地址</span>
+          <input id="cBase" placeholder="https://…/v1 或 http://127.0.0.1:11434/v1"></label>
+        <label class="fld"><span class="lb">API Key</span>
+          <input id="cKey" type="password" placeholder="本地模型可留空" autocomplete="off"></label>
+      </div>
+      <div class="grid2">
+        <label class="fld"><span class="lb">API 协议</span>
+          <select id="cProto">
+            <option value="chat">OpenAI Chat Completions</option>
+            <option value="responses">OpenAI Responses</option>
+          </select></label>
+      </div>
+      <div class="switch" style="margin-top:8px"><span class="lb">跳过 TLS 证书校验</span>
+        <input type="checkbox" id="cTls"></div>
+      <div class="switch" style="margin-top:8px"><span class="lb">关闭思考（直接出正文）</span>
+        <input type="checkbox" id="cNoThink"></div>
+      <div class="hint">思考模型（如 qwen3.5）若把 token 预算全花在思考上、导致正文为空，请勾选此项。</div>
+      <div class="hr"></div>
+      <div class="lb" style="margin-bottom:6px">模型</div>
+      <div id="cModelRows"></div>
+      <button class="xs ghost" id="cAddRow" type="button">+ 添加一行</button>
+      <div class="state err" id="cErr" hidden style="margin-top:10px"></div>
+    </div>
+    <footer>
+      <button id="cCancel">取消</button>
+      <span class="grow"></span>
+      <button class="primary" id="cSave">保存并启用</button>
     </footer>
   </div>
 </div>

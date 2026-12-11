@@ -24,6 +24,7 @@ import (
 
 	"github.com/linguo2625469/workbuddy2api-panel/internal/auth"
 	"github.com/linguo2625469/workbuddy2api-panel/internal/credithist"
+	"github.com/linguo2625469/workbuddy2api-panel/internal/custom"
 	"github.com/linguo2625469/workbuddy2api-panel/internal/httpauth"
 	"github.com/linguo2625469/workbuddy2api-panel/internal/livecfg"
 	"github.com/linguo2625469/workbuddy2api-panel/internal/pool"
@@ -57,6 +58,17 @@ type Config struct {
 	// ApplyConfig 闭包完成热生效（池参数/排程/密钥/脱敏）。error 时配置不写盘。
 	SaveConfig func(raw []byte) (restartRequired []string, err error)
 
+	// Custom 自定义模型注册表（「模型与档位」合并展示）。
+	Custom *custom.Registry
+	// CustomState 自定义连接的运行态（密钥冷却 / 测试 / 发现）。
+	CustomState *custom.RuntimeState
+	// CustomClient 自定义上游出站客户端（测试连接 / 拉模型列表）。
+	CustomClient *custom.Client
+	// CustomProviders 返回当前配置中的自定义连接（已归一化）；nil = 未接线。
+	CustomProviders func() []custom.Provider
+	// SaveCustom 校验并原子落盘自定义连接；main 负责重建 registry 快照。
+	SaveCustom func([]custom.Provider) (restartRequired []string, err error)
+
 	// StickyCount 返回粘性会话绑定数；nil 时报告 0。
 	StickyCount func() int
 	// StickySessions 返回粘性会话绑定明细（面板「粘性会话」视图枚举）；
@@ -65,7 +77,6 @@ type Config struct {
 	// UnbindStickySessions 批量解绑指定会话键，返回实际解绑条数；
 	// nil = 粘性路由未启用/未注入，解绑接口返回 501。
 	UnbindStickySessions func(keys []string) (int, error)
-
 
 	// Usage 逐请求用量记录器（nil = 用量接口返回 501）。
 	Usage *usage.Recorder
@@ -184,6 +195,12 @@ func (p *Panel) routes() {
 	p.mux.HandleFunc("GET /panel/api/request_logs", p.withAuth(p.requestLogs))
 	p.mux.HandleFunc("GET /panel/api/credit_history", p.withAuth(p.creditHistory))
 	p.mux.HandleFunc("GET /panel/api/models", p.withAuth(p.models))
+	p.mux.HandleFunc("GET /panel/api/custom/providers", p.withAuth(p.customProviders))
+	p.mux.HandleFunc("POST /panel/api/custom/providers", p.withAuth(p.customSave))
+	p.mux.HandleFunc("PUT /panel/api/custom/providers/{id}", p.withAuth(p.customUpdate))
+	p.mux.HandleFunc("DELETE /panel/api/custom/providers/{id}", p.withAuth(p.customDelete))
+	p.mux.HandleFunc("POST /panel/api/custom/providers/{id}/test", p.withAuth(p.customTest))
+	p.mux.HandleFunc("POST /panel/api/custom/providers/{id}/discover", p.withAuth(p.customDiscover))
 	p.mux.HandleFunc("POST /panel/api/login/start", p.withAuth(p.loginStart))
 	p.mux.HandleFunc("GET /panel/api/login/poll", p.withAuth(p.loginPoll))
 	p.mux.HandleFunc("GET /panel/api/login/regions", p.withAuth(p.loginRegions))
@@ -313,8 +330,8 @@ func (p *Panel) overview(w http.ResponseWriter, r *http.Request) {
 		"model_locks": p.cfg.Pool.ModelLockView(),
 		// 到期提醒快照的节奏与年龄：界面轮询是 5 秒级，但卡片数据只随余额后台刷新
 		// 更新（默认每 5 分钟）——把这两个数透出，前端才能如实标注「x 分钟前更新」。
-		"balance_refresh_sec":    p.balanceRefreshSec(),
-		"balance_refreshed_at":   p.balanceRefreshedAt(),
+		"balance_refresh_sec":  p.balanceRefreshSec(),
+		"balance_refreshed_at": p.balanceRefreshedAt(),
 	})
 }
 
@@ -520,6 +537,9 @@ func (p *Panel) models(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
+	// 自定义模型：直接读 registry（不走上游、不需要账号）。纯自定义部署因此可用。
+	out = append(out, p.customModelEntries()...)
+
 	if len(out) == 0 {
 		if len(fetchErrs) > 0 {
 			writeErr(w, http.StatusBadGateway, "fetch models: "+strings.Join(fetchErrs, "; "))
@@ -543,6 +563,9 @@ func panelModelEntry(idPrefix, realm string, mi upstream.ModelInfo, remoteEffort
 		"id":                   idPrefix + ":" + mi.ID,
 		"provider":             string(auth.ProviderWorkBuddy),
 		"realm":                realm,
+		"source":               "workbuddy",
+		"source_key":           "workbuddy:" + realm,
+		"source_label":         map[string]string{"cn": "WorkBuddy 国内版 CN", "global": "WorkBuddy 国际版 Global"}[realm],
 		"name":                 mi.Name,
 		"default_effort":       mi.DefaultEffort,
 		"supported_efforts":    mi.Efforts,
@@ -594,11 +617,14 @@ func panelModelEntry(idPrefix, realm string, mi upstream.ModelInfo, remoteEffort
 // Auto 只暴露 ID/名称，能力字段保持未知。
 func panelTraeModelEntry(mi upstream.ModelInfo) map[string]any {
 	entry := map[string]any{
-		"id":       "trae:" + mi.ID,
-		"provider": string(auth.ProviderTrae),
-		"realm":    "cn",
-		"name":     mi.Name,
-		"channel":  string(upstream.TraeChannelForModel(mi.ID)),
+		"id":           "trae:" + mi.ID,
+		"provider":     string(auth.ProviderTrae),
+		"realm":        "cn",
+		"source":       "trae",
+		"source_key":   "trae:cn",
+		"source_label": "Trae",
+		"name":         mi.Name,
+		"channel":      string(upstream.TraeChannelForModel(mi.ID)),
 	}
 	if mi.ContextWindow > 0 {
 		entry["context_length"] = mi.ContextWindow
@@ -1194,6 +1220,3 @@ func writeJSON(w http.ResponseWriter, status int, v any) {
 func writeErr(w http.ResponseWriter, status int, msg string) {
 	writeJSON(w, status, map[string]any{"ok": false, "error": msg})
 }
-
-
-

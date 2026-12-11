@@ -359,7 +359,7 @@ function go(v) {
   document.querySelectorAll('.view').forEach(s => s.hidden = s.id !== 'view-' + v);
   document.querySelectorAll('.nav a').forEach(a => a.classList.toggle('on', a.dataset.view === v));
   $('ttl').textContent = TITLES[v];
-  if (v === 'models' && !$('mdBody').children.length) loadModels();
+  if (v === 'models') { loadCustom(); if (!$('mdBody').children.length) loadModels(); }
   if (v === 'config') loadConfig();
   if (v === 'logs') loadLogs();
   if (v === 'usage') loadUsage();
@@ -668,6 +668,7 @@ async function loadModels() {
       api('request_metrics').catch(() => ({})),
     ]);
     mdAll = d.models || [];
+    fillSourceOptions();
     mdProbes = pr.probes || {};
     mdLocks = Array.isArray(st.model_locks) ? st.model_locks : [];
     mdRecent = Array.isArray(rm.recent) ? rm.recent : [];
@@ -722,10 +723,12 @@ function mdMatch(m, f) {
       if (!text.includes(kw)) return false;
     }
   }
-  /* 来源筛选按后端透出的 provider + realm 两个显式字段判定，不再解析 id 前缀：
-     id 前缀是 wb: / wb:global: / trae: 三态，用 "wb:" 做 startsWith 会把
-     wb:global: 也一起匹配进来。 */
-  if (f.realm && (String(m.provider || '') + ':' + String(m.realm || '')) !== f.realm) return false;
+  /* 来源筛选按后端透出的 source_key 判定（内置条目为 workbuddy:cn 等，自定义为连接 id）；
+     旧数据没有 source_key 时回落到 provider:realm。 */
+  if (f.realm) {
+    const key = m.source_key || (String(m.provider || '') + ':' + String(m.realm || ''));
+    if (key !== f.realm) return false;
+  }
   if (f.cap === 'tool' && !m.supports_tool_call) return false;
   if (f.cap === 'vision' && !m.supports_images) return false;
   if (f.cap === 'reasoning' && !m.supports_reasoning) return false;
@@ -759,6 +762,15 @@ function mdSortList(list, f) {
 // 避免把“上游列出了模型”误当成“当前账号有权限”。
 function mdAvailabilityOf(m, locks, recent) {
   const id = String((m && m.id) || '');
+  if (m && m.is_custom) {
+    const t = m.last_test;
+    if (!t) return { key: 'unknown', label: '待验证', cls: 'mute', tip: '尚未测试连接；目录存在不代表当前可用' };
+    const when = t.at ? new Date(t.at).toLocaleString('zh-CN', { hour12: false }) : '';
+    if (t.ok) {
+      return { key: 'ok', label: '可用', cls: 'ok', tip: '最近测试通过' + (t.latency_ms ? ' · ' + t.latency_ms + 'ms' : '') + (when ? ' · ' + when : '') };
+    }
+    return { key: 'bad', label: '测试失败', cls: 'bad', tip: (t.err || '上游不可达') + (when ? ' · ' + when : '') };
+  }
   if (!id.startsWith('global:')) return null;
   locks = Array.isArray(locks) ? locks : mdLocks;
   recent = Array.isArray(recent) ? recent : mdRecent;
@@ -821,13 +833,15 @@ function mdRowHtml(m, pr) {
   if (m.can_disable_thinking && eff.length && !eff.includes('off')) eff.push('off（可关）');
   const effs = eff.length ? eff.map(e => '<span class="tag warn">' + esc(e) + '</span>').join(' ')
     : '<span style="color:var(--ink-3);font-size:12.5px">' +
-      // Trae 本地缓存有明确能力时按真实值展示；字段缺失时仍显示“未披露”。
-      (m.provider === 'trae' && m.supports_reasoning === undefined ? '上游未披露'
+      // 自定义模型：档位未声明就是不声明（网关不改写出站字段），不冒充"不支持思考"。
+      (m.is_custom ? '未声明'
+        : m.provider === 'trae' && m.supports_reasoning === undefined ? '上游未披露'
         : m.supports_reasoning === false ? '不支持思考'
         : (m.supports_reasoning ? '固定档 · 默认 ' + esc(m.default_effort || '?') : '不支持思考')) + '</span>';
   // 能力徽标：来源 / 默认模型 / 工具调用 / 视觉 / 纯推理（上游目录全字段透出，缺失不显示）
   const caps = [];
-  if (m.provider === 'trae') caps.push('<span class="realm-tag">Trae</span>');
+  if (m.is_custom) caps.push('<span class="realm-tag">' + (m.protocol === 'responses' ? 'Responses' : '自定义') + '</span>');
+  else if (m.provider === 'trae') caps.push('<span class="realm-tag">Trae</span>');
   else if (m.realm === 'global') caps.push('<span class="realm-tag">国际版</span>');
   if (m.is_default) caps.push('<span class="tag ok">默认</span>');
   if (m.supports_tool_call) caps.push('<span class="tag warn">工具</span>');
@@ -835,12 +849,40 @@ function mdRowHtml(m, pr) {
   if (m.supports_reasoning && !m.can_disable_thinking) caps.push('<span class="tag warn">思考常开</span>');
   const capHtml = caps.length ? '<div class="id" style="margin-top:2px">' + caps.join(' ') + '</div>' : '';
   const tip = m.description ? ' title="' + esc(m.description) + '"' : '';
-  return '<tr><td class="mark" aria-hidden="true"><i></i></td><td class="who"' + tip + '><div class="nm"><span class="mid">' + esc(m.id) + '</span>' + mdAvailabilityTag(m) + '</div><div class="id">' + esc(m.name || '') + '</div>' + capHtml + '</td>' +
+  const sub = m.is_custom
+    ? esc(m.name || '') + (m.upstream_id && m.upstream_id !== m.name ? ' · ID: ' + esc(m.upstream_id) : '')
+    : esc(m.name || '');
+  return '<tr><td class="mark" aria-hidden="true"><i></i></td><td class="who"' + tip + '><div class="nm"><span class="mid">' + esc(m.id) + '</span>' + mdAvailabilityTag(m) + '</div><div class="id">' + sub + '</div>' + capHtml + '</td>' +
     '<td class="num">' + rateCell(m) + '</td>' +
     '<td>' + (m.default_effort ? '<span class="tag ok">' + esc(m.default_effort) + '</span>' : '<span style="color:var(--ink-3)">—</span>') + '</td>' +
     '<td class="efs" style="white-space:normal">' + effs + '</td>' +
     '<td class="num">' + (m.context_length ? Math.round(m.context_length / 1000) + 'K' : '—') + '</td>' +
     outCell(m, pr) + '</tr>';
+}
+
+// fillSourceOptions 按当前模型列表动态生成"来源"筛选（内置 workbuddy:cn 等 +
+// 每个自定义连接一项）。选项值就是 source_key，mdMatch 直接比对。
+function fillSourceOptions() {
+  const sel = $('mdRealm');
+  if (!sel) return;
+  const cur = sel.value;
+  // 来源下拉固定四项内置 + 一项「自定义」（所有自定义模型合并），不再按连接拆。
+  const opts = [
+    ['', '全部来源'],
+    ['workbuddy:cn', 'WorkBuddy 国内版 CN'],
+    ['workbuddy:global', 'WorkBuddy 国际版 Global'],
+    ['trae:cn', 'Trae'],
+    ['custom', '自定义'],
+  ];
+  const keys = new Set(opts.map(o => o[0]));
+  sel.innerHTML = opts.map(([k, v]) =>
+    '<option value="' + esc(k) + '">' + esc(v) + '</option>').join('');
+  if (keys.has(cur)) {
+    sel.value = cur;
+  } else if (cur) {
+    sel.value = '';
+    mdFilter.realm = '';
+  }
 }
 
 function renderModels() {
@@ -878,6 +920,252 @@ for (const [id, key] of [['mdRealm', 'realm'], ['mdCap', 'cap'], ['mdEffort', 'e
 }
 $('mdReset').onclick = resetModelFilter;
 $('btnModels').onclick = loadModels;
+
+/* ── 自定义上游（本地模型 / 厂商 coding 套餐） ─────────────────────
+   保存走 /panel/api/custom/providers（后端合并 config.json + 重建 registry），
+   下一次请求立即生效，无需重启。密钥只回掩码；编辑时原样提交掩码即"不修改"。 */
+let customProvs = [];
+let cEditId = null;
+
+async function loadCustom() {
+  try {
+    const d = await api('custom/providers');
+    customProvs = d.providers || [];
+  } catch (e) {
+    customProvs = [];
+  }
+  renderCustomCards();
+}
+
+function renderCustomCards() {
+  const box = $('customBox');
+  if (!box) return;
+  box.hidden = !customProvs.length;
+  $('customNote').textContent = customProvs.length ? customProvs.length + ' 个连接' : '';
+  const wrap = $('customCards');
+  if (!customProvs.length) { wrap.innerHTML = ''; return; }
+  wrap.innerHTML = customProvs.map(p => {
+    const keys = (p.keys || []).length;
+    const cooling = Object.values(p.key_status || {}).filter(k => k && k.cooling).length;
+    const t = p.last_test;
+    const test = t ? (t.ok ? '可用 · ' + (t.latency_ms || 0) + 'ms' : '测试失败') : '未测试';
+    const proto = p.protocol === 'responses' ? 'Responses' : 'Chat';
+    const models = (p.models || []).slice(0, 8)
+      .map(m => '<span class="tag">' + esc(m.name) + (m.id !== m.name ? ' → ' + esc(m.id) : '') + '</span>')
+      .join(' ');
+    return '<div style="border:1px solid var(--line);border-radius:10px;padding:10px 12px;margin-bottom:8px">' +
+      '<div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap">' +
+        '<b>custom</b>' +
+        '<span class="realm-tag">' + esc(p.kind === 'local' ? '本地' : '云端') + '</span>' +
+        '<span class="tag">' + proto + '</span>' +
+        '<span class="note">' + (p.models || []).length + ' 个模型 · ' + keys + ' 把 key' +
+          (cooling ? '（' + cooling + ' 冷却中）' : '') + ' · ' + esc(test) + '</span>' +
+        '<span style="flex:1"></span>' +
+        '<button class="xs ghost" data-ca="test" data-id="' + esc(p.id) + '">测试</button>' +
+        '<button class="xs ghost" data-ca="discover" data-id="' + esc(p.id) + '">拉取模型</button>' +
+        '<button class="xs ghost" data-ca="edit" data-id="' + esc(p.id) + '">编辑</button>' +
+        '<button class="xs ghost" data-ca="toggle" data-id="' + esc(p.id) + '">' + (p.enabled ? '停用' : '启用') + '</button>' +
+        '<button class="xs ghost" data-ca="del" data-id="' + esc(p.id) + '">删除</button>' +
+      '</div>' +
+      '<div class="id" style="margin-top:6px;font-size:12px">' + esc(p.base_url) + '</div>' +
+      '<div style="margin-top:6px">' + models + '</div>' +
+    '</div>';
+  }).join('');
+  wrap.querySelectorAll('button[data-ca]').forEach(b => {
+    b.onclick = () => customAction(b.dataset.ca, b.dataset.id);
+  });
+}
+
+function provPayload(p, overrides) {
+  const base = {
+    id: p.id,
+    name: p.name,
+    base_url: p.base_url,
+    protocol: p.protocol,
+    kind: p.kind,
+    auth: {
+      type: p.auth_type,
+      keys: (p.keys || []).map(k => ({ id: k.id, label: k.label, value: k.value, value_env: k.value_env })),
+    },
+    query: p.query || {},
+    headers: p.headers || {},
+    proxy: p.proxy || '',
+    timeout: p.timeout || {},
+    limits: p.limits || {},
+    retry: p.retry || {},
+    prompt: p.prompt || {},
+    features: p.features || {},
+    discover: p.discover || {},
+    models: (p.models || []).map(m => Object.assign({}, m)),
+    enabled: p.enabled,
+  };
+  return Object.assign(base, overrides || {});
+}
+
+async function customAction(a, id) {
+  const p = customProvs.find(x => x.id === id);
+  if (!p) return;
+  try {
+    if (a === 'edit') { openCustomDlg(p); return; }
+    if (a === 'del') {
+      if (!confirm('删除该自定义连接后，其下模型立即失效。确认？')) return;
+      await api('custom/providers/' + encodeURIComponent(id), { method: 'DELETE' });
+      toast('已删除');
+    } else if (a === 'toggle') {
+      await api('custom/providers/' + encodeURIComponent(id), {
+        method: 'PUT',
+        body: JSON.stringify(provPayload(p, { enabled: !p.enabled })),
+      });
+      toast(!p.enabled ? '已启用' : '已停用');
+    } else if (a === 'test') {
+      const r = await api('custom/providers/' + encodeURIComponent(id) + '/test', { method: 'POST' });
+      toast(r.ok ? '连接成功 · ' + (r.latency_ms || 0) + 'ms' : '测试失败：' + (r.error || ''), r.ok ? 'ok' : 'bad');
+    } else if (a === 'discover') {
+      const r = await api('custom/providers/' + encodeURIComponent(id) + '/discover', { method: 'POST' });
+      const neu = r.new || [];
+      if (neu.length) {
+        alert('上游返回 ' + (r.models || []).length + ' 个模型，其中 ' + neu.length + ' 个尚未登记：\n\n' +
+          neu.join('\n') + '\n\n请在「编辑」里手动加入（未声明不路由）。');
+      } else {
+        toast('没有发现新模型（共 ' + (r.models || []).length + ' 个）');
+      }
+    }
+    await loadCustom();
+    await loadModels();
+  } catch (e) {
+    toast(e.message, 'bad');
+  }
+}
+
+function addModelRow(name, id) {
+  const row = document.createElement('div');
+  row.style.cssText = 'display:flex;gap:8px;margin-bottom:6px;align-items:center';
+  row.innerHTML = '<input class="cName" placeholder="模型名称（唯一，如 glm-4.6）" style="flex:1">' +
+    '<input class="cId" placeholder="模型 ID（发给上游，如 glm-4.6）" style="flex:1">' +
+    '<button class="xs ghost" type="button">删</button>';
+  row.querySelector('.cName').value = name || '';
+  row.querySelector('.cId').value = id || '';
+  row.querySelector('button').onclick = () => row.remove();
+  $('cModelRows').appendChild(row);
+}
+
+function openCustomDlg(p) {
+  cEditId = p ? p.id : null;
+  $('customDlgTitle').textContent = p ? '编辑自定义模型' : '添加自定义模型';
+  $('cBase').value = p ? p.base_url : '';
+  $('cKey').value = p && p.keys && p.keys[0] ? p.keys[0].value : '';
+  $('cProto').value = p ? p.protocol : 'chat';
+  $('cTls').checked = !!(p && p.tls_skip_verify);
+  const noThink = p && p.features && p.features.effort_style === 'disable_thinking';
+  $('cNoThink').checked = !!noThink;
+  $('cErr').hidden = true;
+  $('cModelRows').innerHTML = '';
+  const rows = (p && p.models && p.models.length) ? p.models : [{ name: '', id: '' }];
+  rows.forEach(m => addModelRow(m.name, m.id));
+  $('customVeil').classList.add('on');
+  setTimeout(() => $('cBase').focus(), 60);
+}
+
+function closeCustomDlg() {
+  $('customVeil').classList.remove('on');
+  cEditId = null;
+}
+
+function customFormModels() {
+  const out = [];
+  $('cModelRows').querySelectorAll('div').forEach(row => {
+    const name = row.querySelector('.cName').value.trim();
+    const id = row.querySelector('.cId').value.trim();
+    if (!name && !id) return;
+    out.push({ name: name || id, id });
+  });
+  return out;
+}
+
+async function saveCustomDlg() {
+  const err = $('cErr');
+  err.hidden = true;
+  const base = $('cBase').value.trim();
+  if (!base) { err.textContent = 'API 地址不能为空'; err.hidden = false; return; }
+  const models = customFormModels();
+  if (!models.length) { err.textContent = '至少填一个模型'; err.hidden = false; return; }
+  const names = new Set();
+  for (const m of models) {
+    if (!m.id) { err.textContent = '模型「' + m.name + '」缺少模型 ID'; err.hidden = false; return; }
+    if (names.has(m.name)) { err.textContent = '模型名称「' + m.name + '」在本连接内重复'; err.hidden = false; return; }
+    names.add(m.name);
+    const clash = customProvs.find(p => p.id !== cEditId && (p.models || []).some(x => x.name === m.name));
+    if (clash) {
+      err.textContent = '模型名称「' + m.name + '」已被其他自定义连接使用，请换一个名称';
+      err.hidden = false;
+      return;
+    }
+  }
+  const keyInput = $('cKey').value.trim();
+  const existing = cEditId ? customProvs.find(p => p.id === cEditId) : null;
+  const payload = {
+    base_url: base,
+    protocol: $('cProto').value,
+    tls_skip_verify: $('cTls').checked,
+    models: models,
+  };
+  // 关闭思考：勾选时用专门 effort_style；取消勾选时把该值清回 none。
+  const oldFeatures = existing ? (existing.features || {}) : {};
+  if ($('cNoThink').checked) {
+    payload.features = Object.assign({}, oldFeatures, { effort_style: 'disable_thinking' });
+  } else {
+    const f = Object.assign({}, oldFeatures);
+    if (f.effort_style === 'disable_thinking') f.effort_style = 'none';
+    payload.features = f;
+  }
+  if (existing) {
+    payload.id = existing.id;
+    payload.kind = existing.kind;
+    payload.query = existing.query || {};
+    payload.headers = existing.headers || {};
+    payload.proxy = existing.proxy || '';
+    payload.timeout = existing.timeout || {};
+    payload.limits = existing.limits || {};
+    payload.retry = existing.retry || {};
+    payload.prompt = existing.prompt || {};
+    payload.features = payload.features; // 上面已按 noThink 勾选算好
+    payload.discover = existing.discover || {};
+    payload.enabled = existing.enabled;
+    const keys = (existing.keys || []).map(k => ({ id: k.id, label: k.label, value: k.value, value_env: k.value_env }));
+    if (keys.length) {
+      if (keyInput && keyInput !== keys[0].value) keys[0].value = keyInput;
+      payload.auth = { type: existing.auth_type || 'bearer', keys: keys };
+    } else {
+      payload.auth = keyInput ? { type: 'bearer', keys: [{ id: 'k1', value: keyInput }] } : { type: 'none', keys: [] };
+    }
+  } else {
+    payload.auth = keyInput ? { type: 'bearer', keys: [{ id: 'k1', value: keyInput }] } : { type: 'none', keys: [] };
+  }
+  if (existing) {
+    // 保留模型上已声明的能力/档位字段：只覆盖名称与 ID，其余原样带回。
+    const oldModels = existing.models || [];
+    payload.models = models.map(m => {
+      const old = oldModels.find(o => o.name === m.name);
+      return old ? Object.assign({}, old, { name: m.name, id: m.id }) : m;
+    });
+  }
+  try {
+    const path = 'custom/providers' + (cEditId ? '/' + encodeURIComponent(cEditId) : '');
+    await api(path, { method: cEditId ? 'PUT' : 'POST', body: JSON.stringify(payload) });
+    toast('已保存并启用');
+    closeCustomDlg();
+    await loadCustom();
+    await loadModels();
+  } catch (e) {
+    err.textContent = e.message;
+    err.hidden = false;
+  }
+}
+
+$('btnAddCustom').onclick = () => openCustomDlg(null);
+$('cCancel').onclick = closeCustomDlg;
+$('cAddRow').onclick = () => addModelRow('', '');
+$('cSave').onclick = saveCustomDlg;
 
 /* ── 日志（频道：全部/任务/对话/系统） ─────────────────────────────── */
 let logCh = 'all';

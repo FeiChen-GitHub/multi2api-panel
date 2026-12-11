@@ -49,3 +49,56 @@
 | `internal/prompt/personas/coffee.md` + `coffee.json` | 破甲工作流人格（约 4KB，六域路由 + 门锁 json），建议配 `persona_mode=replace` |
 
 均为纯文本，随时可改，改完重启进程生效（同上加载策略）。`coffee.md` 是内置文件但**不是内置名**，需按路径引用：`"persona": "internal/prompt/personas/coffee.md"`。
+
+## custom_providers（自定义模型接入）
+
+与账号池完全独立：没有签到、积分、realm；每个连接只有 base_url + 密钥 + 协议 + 模型清单。
+面板「模型与档位 → + 自定义模型」保存后**立即生效**（原子写本文件 + 重建内存注册表），不需要重启。
+
+| 字段 | 缺省 | 说明 |
+|---|---|---|
+| `id` | 自动 | 内部主键（确定性哈希）；一般不用手填 |
+| `name` | host | 连接显示名，仅用于面板/日志，不参与路由 |
+| `base_url` | 必填 | 到 `/v1` 等价前缀为止；自动去掉尾斜杠与误粘的 `/chat/completions`、`/responses`。允许内网/回环（本地模型） |
+| `protocol` | `chat` | `chat`（Chat Completions）或 `responses`（OpenAI Responses） |
+| `kind` | 自动 | `local`（host 回环/私网）/`cloud`；决定超时与并发默认值 |
+| `auth.type` | 自动 | `none`（无 key）/`bearer`/`header`/`query` |
+| `auth.keys[].value` | 空 | 密钥明文；也可用 `value_env` 引用环境变量 |
+| `models[].name` | = id | **模型名称：全局唯一**，对外名 `custom:<name>`；重名保存报错，需手动改 |
+| `models[].id` | 必填 | 上游真实模型名（可以重复、可含冒号如 `qwen3:32b`） |
+| `models[].efforts` / `default_effort` | 空 | 声明思考档位（`off/minimal/low/medium/high/xhigh/max`）；空 = 不声明、网关不改写 |
+| `features.effort_style` | `none` | chat：`none`/`reasoning_effort`/`thinking_object`/`enable_thinking`；responses 仅 `none`/`reasoning` |
+| `timeout.header` / `idle` | 按 kind | 首字节 / 流中空闲上限（本地默认 300s，云端 120s/180s） |
+| `limits.max_in_flight` | 按 kind | 每连接并发（本地默认 2，云端 4） |
+
+示例：
+
+```json
+"custom_providers": [
+  {
+    "name": "ollama",
+    "base_url": "http://127.0.0.1:11434/v1",
+    "protocol": "chat",
+    "auth": { "type": "none" },
+    "models": [
+      { "name": "qwen3-32b", "id": "qwen3:32b", "context_length": 32768 }
+    ]
+  },
+  {
+    "name": "open.bigmodel.cn",
+    "base_url": "https://…/v1",
+    "protocol": "chat",
+    "auth": { "type": "bearer", "keys": [{ "id": "k1", "value": "sk-…" }] },
+    "features": { "effort_style": "thinking_object" },
+    "models": [
+      { "name": "glm-4.6", "id": "glm-4.6", "efforts": ["low", "medium", "high"], "default_effort": "medium" }
+    ]
+  }
+]
+```
+
+- 客户端调用：`"model": "custom:<name>"`（例如 `custom:glm-4.6`）。裸名仍是 400。
+- **未声明不路由**：没登记的模型名一律 400 `model_unavailable`，不会透传。
+- `protocol=responses` 时，网关自动完成 chat↔responses 双向转换（入站 chat 与 Responses 两种客户端都可直连）。
+- 隐藏：`models.hidden` 写 `"custom:<name>"` 即精确隐藏。
+- 面板与配置回显中的密钥只显示末 4 位（`••••abcd`）；保存时该形态视为"未修改"。
