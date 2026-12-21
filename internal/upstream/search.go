@@ -83,14 +83,19 @@ type SearchOutcome struct {
 //   - X-Agent-Intent：官方固定 "craft"（搜索请求不携带会话 mode）
 //   - X-Agent-Runtime：官方 2.166.0 起必发，无 runtime 时回落 "other"
 //
-// 为什么整体复用 ChatHeaders 而不是照抄官方 WebSearchTool 的精简头清单：
-// 官方 CLI 的搜索头就是它**同一个客户端**的通用头（CLI 的 chat 与搜索共用
-// `CLI/<ver>` UA、同一套会话头族），搜索并没有独立的头族。本项目出站身份是
-// WorkBuddy 桌面端，chat 一直用 ChatHeaders 那套；若搜索另发一套精简头，上游会看到
-// 「同一账号同一时段存在两种不同客户端指纹」，反而更像异常。故搜索 = 桌面端头族
-// + 搜索特有的三项覆盖。
+// 为什么整体复用完整头族（chatHeadersFull）而不是 CN chat 的精简头或照抄官方
+// WebSearchTool 的精简清单：官方 CLI 的搜索头就是它**同一个客户端**的通用头
+// （CLI 的 chat 与搜索共用 `CLI/<ver>` UA、同一套会话头族），搜索并没有独立的头族。
+// 本项目出站身份是 WorkBuddy 桌面端，搜索一直用完整头族那套；若搜索另发一套精简头，
+// 上游会看到「同一账号同一时段存在两种不同客户端指纹」，反而更像异常。故搜索 =
+// 桌面端完整头族 + 搜索特有的三项覆盖。
+//
+// 注意：CN chat 的官方精简头（ChatHeaders → officialCNChatHeaders，PR279）只针对
+// /v2/chat/completions——那个端点多带头会被判非真实客户端并吊销会话；搜索
+// /agenttool/v1/search 是独立端点，无此风控，且官方 WebSearchTool 复用通用头族，
+// 故这里显式走 chatHeadersFull 而非 ChatHeaders，避免被 CN 精简分流误伤。
 func (c *Client) SearchHeaders(req *http.Request, a *auth.Auth, clientIP string, meta ChatMeta) {
-	c.ChatHeaders(req, a, clientIP, meta)
+	c.chatHeadersFull(req, a, clientIP, meta)
 	req.Header.Set("Accept", "application/json")
 	// 官方搜索 Content-Type 带 charset（MediaType.APPLICATION_JSON_UTF8）。
 	req.Header.Set("Content-Type", "application/json;charset=UTF-8")

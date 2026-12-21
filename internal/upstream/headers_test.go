@@ -5,22 +5,23 @@ import (
 	"encoding/json"
 	"net/http"
 	"regexp"
+	"strings"
 	"testing"
 
 	"github.com/linguo2625469/workbuddy2api-panel/internal/auth"
 )
 
-// TestChatHeadersAlwaysSendConversationTrio 回归 issue #190：国际端点收紧通道
-// 校验后，缺 X-Conversation-ID 的聊天请求会 400 / 11128（conversation id
+// TestChatHeadersAlwaysSendConversationTrio 回归 issue #190：国际端点（global）收紧
+// 通道校验后，缺 X-Conversation-ID 的聊天请求会 400 / 11128（conversation id
 // missing）。即使调用方没给会话 ID（零值 ChatMeta），三元组也必须齐全，
-// 且兜底 ID 是 32 位 hex。
+// 且兜底 ID 是 32 位 hex。CN 区已对齐官方精简头（不发会话头族），故用 global 账号测。
 func TestChatHeadersAlwaysSendConversationTrio(t *testing.T) {
 	c := &Client{}
 	req, err := http.NewRequest(http.MethodPost, "https://example.com/v2/chat/completions", nil)
 	if err != nil {
 		t.Fatal(err)
 	}
-	c.ChatHeaders(req, testAuth(), "", ChatMeta{})
+	c.ChatHeaders(req, globalTestAuth(), "", ChatMeta{})
 
 	hex32 := regexp.MustCompile(`^[0-9a-f]{32}$`)
 	for _, h := range []string{
@@ -39,18 +40,18 @@ func TestChatHeadersAlwaysSendConversationTrio(t *testing.T) {
 
 	// 兜底会话 ID 每次请求新生成（不是常量），且与 request/message ID 不冲突。
 	req2, _ := http.NewRequest(http.MethodPost, "https://example.com/v2/chat/completions", nil)
-	c.ChatHeaders(req2, testAuth(), "", ChatMeta{})
+	c.ChatHeaders(req2, globalTestAuth(), "", ChatMeta{})
 	if req.Header.Get("X-Conversation-ID") == req2.Header.Get("X-Conversation-ID") {
 		t.Error("fallback X-Conversation-ID should be fresh per request")
 	}
 }
 
-// TestChatHeadersPreservesConversationID 入站带来的会话 ID 优先透传，不被兜底覆盖。
+// TestChatHeadersPreservesConversationID 入站带来的会话 ID 优先透传，不被兜底覆盖（global）。
 func TestChatHeadersPreservesConversationID(t *testing.T) {
 	c := &Client{}
 	req, _ := http.NewRequest(http.MethodPost, "https://example.com/v2/chat/completions", nil)
 	const conv = "0123456789abcdef0123456789abcdef"
-	c.ChatHeaders(req, testAuth(), "", ChatMeta{ConversationID: conv})
+	c.ChatHeaders(req, globalTestAuth(), "", ChatMeta{ConversationID: conv})
 	if got := req.Header.Get("X-Conversation-ID"); got != conv {
 		t.Errorf("X-Conversation-ID = %q, want supplied %q", got, conv)
 	}
@@ -61,14 +62,68 @@ func testAuth() *auth.Auth {
 	return &auth.Auth{UID: "u1", AccessToken: "at"}
 }
 
-// TestChatHeadersIdentityHeaders 对齐官方 runIdentityHeaders：企业切换账号的
+// globalTestAuth 返回最小的 global 账号（domain 命中 .workbuddy.ai → IsGlobal()=true）。
+// 会话头族 / 身份头族 / X-IDE-* 只在 global 区注入，相关回归测试需用此账号。
+func globalTestAuth() *auth.Auth {
+	return &auth.Auth{UID: "u1", AccessToken: "at", Domain: "www.workbuddy.ai"}
+}
+
+// TestOfficialCNChatHeaders CN 区 chat 出站必须严格对齐官方桌面端精简头集合（PR279）：
+// 只发 authorization/user-agent/x-domain/x-product/x-request-id/x-user-id
+// + content-type/accept。多带官方不发的头会导致「首次 200、随后 401」（会话被吊销）。
+func TestOfficialCNChatHeaders(t *testing.T) {
+	c := &Client{}
+	a := &auth.Auth{UID: "u1", AccessToken: "at", Domain: "www.workbuddy.cn"}
+	req, _ := http.NewRequest(http.MethodPost, "https://www.workbuddy.cn/v2/chat/completions", nil)
+	c.ChatHeaders(req, a, "1.2.3.4", ChatMeta{ConversationID: "0123456789abcdef0123456789abcdef"})
+
+	get := func(k string) string { return req.Header.Get(k) }
+	if got := get("Authorization"); got != "Bearer at" {
+		t.Errorf("Authorization = %q, want Bearer at", got)
+	}
+	if got := get("X-Domain"); got != "www.workbuddy.cn" {
+		t.Errorf("X-Domain = %q, want www.workbuddy.cn (官方固定值)", got)
+	}
+	if got := get("X-Product"); got != "SaaS" {
+		t.Errorf("X-Product = %q, want SaaS", got)
+	}
+	if got := get("X-User-Id"); got != "u1" {
+		t.Errorf("X-User-Id = %q, want u1", got)
+	}
+	if !regexp.MustCompile(`^[0-9a-f]{32}$`).MatchString(get("X-Request-ID")) {
+		t.Errorf("X-Request-ID = %q, want 32 hex", get("X-Request-ID"))
+	}
+	if !strings.HasPrefix(get("User-Agent"), "WorkBuddy/") {
+		t.Errorf("User-Agent = %q, want WorkBuddy/*", get("User-Agent"))
+	}
+	// 官方 CN 不发的头一律不得出现（多带会被判非真实客户端 → 会话吊销）。
+	for _, h := range []string{
+		"X-Conversation-ID", "X-Conversation-Request-ID", "X-Conversation-Message-ID",
+		"X-Auth-Method", "X-Id-Source", "X-Userinfo",
+		"X-IDE-Name", "X-IDE-Type", "X-IDE-Version", "X-Agent-Purpose",
+		"X-Machine-ID", "X-Session-ID", "X-Device-Token",
+		"Origin", "Referer", "X-Requested-With", "Accept-Language",
+		"X-CodeBuddy-Request", "X-Enterprise-Id", "X-No-Enterprise-Id",
+		"X-Forwarded-For", "X-Real-IP", "X-Client-IP",
+		"X-B3-TraceId", "X-B3-SpanId", "X-Trace-ID", "X-Root-Request-ID",
+		"X-Refresh-Token",
+	} {
+		if got := get(h); got != "" {
+			t.Errorf("CN chat 不应携带 %s = %q", h, got)
+		}
+	}
+}
+
+// TestChatHeadersIdentityHeaders 对齐官方 runIdentityHeaders：global 区企业切换账号的
 // X-Auth-Method / X-Id-Source / X-Userinfo(base64) 必须注入，缺这些头会让上游
 // 网关层把企业会话判为 401 invalid_token。同时验证 X-Userinfo 解码后的字段。
+// CN 区已对齐官方精简头（不发身份头族），故用 global 账号测。
 func TestChatHeadersIdentityHeaders(t *testing.T) {
 	c := &Client{}
 	a := &auth.Auth{
 		UID:          "u1",
 		AccessToken:  "at",
+		Domain:       "www.workbuddy.ai",
 		EnterpriseID: "ent-1",
 		Method:       "enterprise_switch",
 		IDSource:     "wecom",
@@ -104,12 +159,12 @@ func TestChatHeadersIdentityHeaders(t *testing.T) {
 	}
 }
 
-// TestChatHeadersIdentityHeadersOmitted 纯个人号（无企业/身份元数据）不注入
-// X-Userinfo，避免发空身份声明（对齐官方条件 + 零回归）。
+// TestChatHeadersIdentityHeadersOmitted global 区纯个人号（无企业/身份元数据）
+// 不注入 X-Userinfo，避免发空身份声明（对齐官方条件 + 零回归）。
 func TestChatHeadersIdentityHeadersOmitted(t *testing.T) {
 	c := &Client{}
 	req, _ := http.NewRequest(http.MethodPost, "https://example.com/v2/chat/completions", nil)
-	c.ChatHeaders(req, testAuth(), "", ChatMeta{})
+	c.ChatHeaders(req, globalTestAuth(), "", ChatMeta{})
 	for _, h := range []string{"X-Auth-Method", "X-Id-Source", "X-Userinfo"} {
 		if got := req.Header.Get(h); got != "" {
 			t.Errorf("%s = %q, want omitted for personal account", h, got)

@@ -192,12 +192,51 @@ type ChatMeta struct {
 	TraceID               string // X-Trace-ID：入站透传值，空则回落 conversationRequestID
 }
 
-// ChatHeaders 在 common 之上加 chat 专属的账号头。
-// 缺省字段用 X-No-* 约定（与 CodeBuddy 官方 CLI 一致）。
-// clientIP 为本次请求的客户端 IP（按参数传递，不读共享字段——避免并发串扰）；
-// PassthroughIP=false 或 clientIP 为空时不注入 IP 头。
-// meta 为会话头族元数据（纯新增，不改既有头），见 injectConversationHeaders。
+// ChatHeaders 构造 chat 出站头，按 realm 分流：
+//
+//   - CN 区：对齐官方 WorkBuddy 桌面端 5.8.3 的精简头集合（PR279 实证：重登后
+//     连续 214 次全 200）。官方 CN chat 只发 authorization / user-agent /
+//     x-domain / x-product / x-request-id / x-user-id + content-type / accept。
+//     多带官方不发的 X-IDE-* / X-Machine-ID / X-Session-ID / X-Device-Token /
+//     Origin / Referer / X-Conversation-* 等头，会被上游判为「非真实客户端」：
+//     首次请求 200 后整个会话被吊销（WWW-Authenticate: invalid_token,
+//     error_description="Session has been revoked"）——即「首次 200、随后 401」
+//     的根因。走 c.officialCNChatHeaders，不调 CommonHeaders。
+//   - global 区：沿用既有完整头集合（#190 实测 workbuddy.ai 端点通道校验需要
+//     X-Conversation-* 会话三元组，缺则 400/11128），逻辑原样保留在 chatHeadersFull。
 func (c *Client) ChatHeaders(req *http.Request, a *auth.Auth, clientIP string, meta ChatMeta) {
+	if a != nil && !a.IsGlobal() {
+		c.officialCNChatHeaders(req, a)
+		return
+	}
+	c.chatHeadersFull(req, a, clientIP, meta)
+}
+
+// officialCNChatHeaders 官方 CN 桌面端 chat 精简头集合（PR279，214 次连续 200 实证）。
+// 严格只发这 8 个头：content-type / accept / user-agent / authorization /
+// x-domain / x-product / x-request-id / x-user-id。
+// 绝不调 CommonHeaders——后者注入 Origin/Referer/X-Requested-With/Accept-Language/
+// X-CodeBuddy-Request/X-Machine-ID/X-Session-ID，均为官方 CN 不发的头。
+// 也不注入身份头族 / X-IDE-* / 会话头族 / IP 头 / 设备令牌（同上，官方 CN 不发）。
+func (c *Client) officialCNChatHeaders(req *http.Request, a *auth.Auth) {
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("Accept", "text/event-stream")
+	req.Header.Set("User-Agent", c.userAgent(a))
+	if at := a.AccessTokenValue(); at != "" {
+		req.Header.Set("Authorization", "Bearer "+at)
+	}
+	// 官方 CN 固定 x-domain=www.workbuddy.cn（与 chat host 一致），不读登录会话 domain。
+	req.Header.Set("X-Domain", "www.workbuddy.cn")
+	req.Header.Set("X-Product", "SaaS")
+	req.Header.Set("X-Request-ID", session.NewMessageID())
+	if a.UID != "" {
+		req.Header.Set("X-User-Id", a.UID)
+	}
+}
+
+// chatHeadersFull global 区既有完整头集合（原 ChatHeaders 主体，逻辑未动）。
+// meta 为会话头族元数据，见 injectConversationHeaders。
+func (c *Client) chatHeadersFull(req *http.Request, a *auth.Auth, clientIP string, meta ChatMeta) {
 	c.CommonHeaders(req, a)
 	// chat 流式 Accept 覆盖 CommonHeaders 的非流式默认（D6）。
 	req.Header.Set("Accept", "application/json, text/event-stream")

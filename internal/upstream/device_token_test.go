@@ -14,9 +14,10 @@ import (
 	"github.com/linguo2625469/workbuddy2api-panel/internal/auth"
 )
 
-// TestDeviceTokenInjected_WhenSet auth.Auth.DeviceToken 非空时 chat/billing 请求均注入。
+// TestDeviceTokenInjected_WhenSet auth.Auth.DeviceToken 非空时 global chat / billing
+// 请求均注入。CN chat 已对齐官方精简头（不发 X-Device-Token），故 chat 场景用 global 账号。
 func TestDeviceTokenInjected_WhenSet(t *testing.T) {
-	a := &auth.Auth{AccessToken: "at", UID: "u1", DeviceToken: "tok-from-auth"}
+	a := &auth.Auth{AccessToken: "at", UID: "u1", Domain: "www.workbuddy.ai", DeviceToken: "tok-from-auth"}
 	// 用 server 端验证而非 RoundTripper 捕获：更贴近真实注入路径。
 	for _, tc := range []struct {
 		name     string
@@ -54,9 +55,9 @@ func TestDeviceTokenInjected_WhenSet(t *testing.T) {
 	}
 }
 
-// TestDeviceTokenNotInjected_WhenEmpty 所有来源皆空时不注入该头。
+// TestDeviceTokenNotInjected_WhenEmpty 所有来源皆空时不注入该头（global chat）。
 func TestDeviceTokenNotInjected_WhenEmpty(t *testing.T) {
-	a := &auth.Auth{AccessToken: "at", UID: "u1"} // DeviceToken 空
+	a := &auth.Auth{AccessToken: "at", UID: "u1", Domain: "www.workbuddy.ai"} // DeviceToken 空
 	var got string
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		got = r.Header.Get("X-Device-Token")
@@ -107,7 +108,7 @@ func TestDeviceTokenFromConfigOrFile_Overrides(t *testing.T) {
 			// 每个用例用独立缓存：device token 文件缓存 5 分钟，case 间会串扰。
 			save := resetDeviceTokenFileCache(fp)
 			defer save()
-			a := &auth.Auth{AccessToken: "at", UID: "u1", DeviceToken: tc.auth}
+			a := &auth.Auth{AccessToken: "at", UID: "u1", Domain: "www.workbuddy.ai", DeviceToken: tc.auth}
 			var got string
 			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 				got = r.Header.Get("X-Device-Token")
