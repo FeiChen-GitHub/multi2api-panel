@@ -60,6 +60,10 @@ func GatewayHint(kind ErrKind, msg string, ctx HintContext) string {
 		return "upstream rejected the request channel (it may not look like the official client); check user-agent/headers or an intercepting proxy, then retry"
 	case ErrSessionDead:
 		return "account session expired at upstream; the account is disabled until re-login"
+	case ErrAuthRevoked:
+		// 401 网关层鉴权失效：网关已尝试 refresh + 同号重试仍失败。明确告诉客户端
+		// 这是凭证问题（换号/重登），不是服务端过载，别按 503 盲目重试。
+		return "access token session revoked at upstream (invalid_token); re-login the account or switch credentials"
 	case ErrHardCredit:
 		return "account credits exhausted at upstream; waiting for daily check-in to restore"
 	case ErrUpstreamBusy:

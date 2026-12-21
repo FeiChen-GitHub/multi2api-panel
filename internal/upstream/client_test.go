@@ -693,3 +693,47 @@ func TestClassifyRealChannelRefusedBody(t *testing.T) {
 		t.Fatalf("Classify(real 11-128, 403)=%v want ErrChannelRefused", got)
 	}
 }
+
+// TestClassifyWithHeaderAuthRevoked 401 网关层鉴权失效识别：WWW-Authenticate 的
+// invalid_token/revoked 与 APISIX 401 HTML 都应归 ErrAuthRevoked（触发 refresh
+// 重试、末端 401 透传），而不是 Classify 对纯 HTML body 的 ErrClient 兜底。
+func TestClassifyWithHeaderAuthRevoked(t *testing.T) {
+	apisixHTML := `<html><head><title>401 Authorization Required</title></head>` +
+		`<body><center><h1>401 Authorization Required</h1></center><hr><center>openresty</center>` +
+		`<p><em>Powered by <a href="https://apisix.apache.org/">APISIX</a>.</em></p></body></html>`
+	revokedHdr := http.Header{"Www-Authenticate": []string{
+		`Bearer realm="copilot", error="invalid_token", error_description="Session has been revoked, please login again"`,
+	}}
+	invalidTokenHdr := http.Header{"Www-Authenticate": []string{
+		`Bearer realm="copilot", error="invalid_token", error_description="invalid token"`,
+	}}
+	cases := []struct {
+		name   string
+		status int
+		body   string
+		hdr    http.Header
+		want   ErrKind
+	}{
+		{"WWW-Authenticate revoked + HTML body", 401, apisixHTML, revokedHdr, ErrAuthRevoked},
+		{"WWW-Authenticate invalid_token only", 401, apisixHTML, invalidTokenHdr, ErrAuthRevoked},
+		{"APISIX HTML body without header", 401, apisixHTML, nil, ErrAuthRevoked},
+		{"401 business body 12153 stays session_dead", 401, `{"code":12153,"msg":"offline"}`, nil, ErrSessionDead},
+		{"401 other body no header stays client", 401, `some error`, nil, ErrClient},
+		{"200 never auth revoked", 200, `ok`, revokedHdr, ErrNone},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			if got := ClassifyWithHeader(c.status, c.body, c.hdr); got != c.want {
+				t.Errorf("ClassifyWithHeader(%d, %q, %v)=%v want %v", c.status, c.body, c.hdr, got, c.want)
+			}
+		})
+	}
+	// 原 Classify 签名不变：同样输入仍归 ErrClient（零回归保证）。
+	if got := Classify(401, apisixHTML); got != ErrClient {
+		t.Errorf("Classify(401, apisixHTML)=%v want ErrClient (unchanged)", got)
+	}
+	// 非 401 即使带 revoked 头也绝不能被判成鉴权失效（防止误伤 WAF/限流分类）。
+	if got := ClassifyWithHeader(403, `x`, revokedHdr); got == ErrAuthRevoked {
+		t.Errorf("403 with revoked header must not be ErrAuthRevoked, got %v", got)
+	}
+}

@@ -942,6 +942,12 @@ func (h *Handler) chatCore(w http.ResponseWriter, r *http.Request, body []byte, 
 	}
 
 	tried := map[auth.AccountKey]bool{}
+	// authRevokedRetried 记录本次请求中哪些账号因 401 网关层鉴权失效（ErrAuthRevoked）
+	// 已做过一次 refresh 重试。防止「refresh 成功但新 token 仍被拒」时同一账号无限刷新
+	// ——每号每请求最多刷新一次，第二次命中落常规失败路径（软冷却换号）。
+	authRevokedRetried := map[auth.AccountKey]bool{}
+	// forcedAcct 非空时下一轮强制复用该账号（401 鉴权失效 refresh 成功后同号重试）。
+	var forcedAcct *auth.Auth
 	var lastErr error
 	// modelBlock 记录本次是否因「模型级冷却」而选不到号（下方 acct==nil 分支填充）。
 	// 默认零值 Blocked=false = 按既有的"没有可用账号"口径报错。
@@ -1112,9 +1118,13 @@ func (h *Handler) chatCore(w http.ResponseWriter, r *http.Request, body []byte, 
 	chatMeta.TraceID = r.Header.Get("X-Trace-ID")
 
 	for i := 0; i < h.cfg.MaxRotate; i++ {
-		// 选号：粘性号优先（PickByUIDForModel 已校验该模型可用性 + 在途未满），否则普通轮换。
+		// 选号：refresh 成功后强制复用同号（token 已换新）> 粘性号 > 普通轮换。
 		var acct *auth.Auth
-		if stickyKey != "" {
+		if forcedAcct != nil {
+			acct = forcedAcct
+			forcedAcct = nil
+		}
+		if acct == nil && stickyKey != "" {
 			acct = h.cfg.Pool.PickByKeyForModel(stickyKey, bareModel)
 			// 跨域回退开启且请求未显式写 realm 时，粘性号可以落在同 provider 的任一域
 			// （回退成功后绑的是另一域的账号，下一轮不该被 realm 校验立刻解绑）。
@@ -1276,6 +1286,45 @@ func (h *Handler) chatCore(w http.ResponseWriter, r *http.Request, body []byte, 
 				// 业务码与原文，而不是只剩最终 503。
 				log.Printf("WARN: [server] trae upstream acct=%s model=%s status=%d kind=%s body=%s",
 					logfmt.Label(acct.UID, acct.Nickname), bareModel, status, kind, logfmt.Truncate(errBody, 200))
+			}
+			// 401 网关层鉴权失效（accessToken 对应服务端会话被吊销）：对齐官方客户端
+			// refreshRunAuth —— 用 refreshToken 换一份新 token 后**同号重试一次**，而不是
+			// 当普通 4xx 换号、对外伪装成 503。每号每请求最多刷新一次，第二次命中不再
+			// 刷新（落常规失败路径），防「refresh 成功但新 token 仍被拒」无限循环。
+			// 只处理 WorkBuddy 账号：Trae 的 401 由其自身通道分类，不走这条。
+			if !isTrae && kind == upstream.ErrAuthRevoked && !authRevokedRetried[acct.Key()] {
+				authRevokedRetried[acct.Key()] = true
+				log.Printf("WARN: [server] chat auth revoked acct=%s: 401WWW-Authenticate invalid_token/revoked, refreshing token (body=%s)",
+					logfmt.Label(acct.UID, acct.Nickname), logfmt.Truncate(errBody, 160))
+				if rerr := upClient.RefreshToken(r.Context(), acct); rerr != nil {
+					// refresh 失败：refresh token 也 revoked（ErrSessionDead）→ 会话不可自愈，
+					// 永久禁用需人工重登（与 1172 行 NeedsRefresh 失败同口径）；其余换号。
+					lastErr = rerr
+					var rue *upstream.Error
+					if errors.As(rerr, &rue) && rue.Kind == upstream.ErrSessionDead {
+						h.cfg.Pool.Disable(acct.UID, "refresh session dead (auth revoked, 401)")
+					} else {
+						h.cfg.Pool.NoteError(acct.UID)
+					}
+					fail(acct.Key())
+					if !rotateBackoff(i, r.Context()) {
+						break
+					}
+					continue
+				}
+				// refresh 成功：新 token 已在 RefreshToken 内写回 auth 对象，落盘持久化
+				// （下次启动/别的进程用新 token），同号重试本次请求。
+				if serr := acct.SaveAtomic(); serr != nil {
+					log.Printf("ERR: [server] chat auth-revoked refresh acct=%s: save auth failed: %v",
+						logfmt.Label(acct.UID, acct.Nickname), serr)
+				}
+				forcedAcct = acct
+				delete(tried, acct.Key())
+				fail(acct.Key())
+				if !rotateBackoff(i, r.Context()) {
+					break
+				}
+				continue
 			}
 			// Trae：SOLO 撞权益/配额不足（1005/4008）→ 同一账号降级到 Work 通道重试一次
 			// （trae2api 的 executeWorkRequest 语义）。此时响应首字节尚未写出，可以安全切换；
@@ -1655,6 +1704,14 @@ func (h *Handler) chatCore(w http.ResponseWriter, r *http.Request, body []byte, 
 			// 该做的是换个模型。用 400 + 明确的 code 把不可重试的性质讲清楚。
 			code = "model_unavailable"
 			status = http.StatusBadRequest
+		case upstream.ErrAuthRevoked:
+			// 401 网关层鉴权失效（accessToken 会话被吊销）。轮转内已尝试 refresh +
+			// 同号重试仍失败（或 refresh 失败）才到这里。用 401 + 明确 code 告诉客户端
+			// 「这是账号凭证问题，不是服务端过载」，不再伪装成 503 误导重试方向。
+			// 上游原文（APISIX 401 HTML / WWW-Authenticate）在下方统一透传。
+			status = http.StatusUnauthorized
+			code = "auth_revoked"
+			msg = "upstream session revoked (invalid_token): re-login the account or switch credentials"
 		}
 		if s := strings.TrimSpace(ue.Msg); s != "" {
 			// 上游原文优先：透传 code/msg/requestId，不拼接本地前缀。
@@ -1901,6 +1958,11 @@ func (h *Handler) applyErrorPolicyFor(uid string, kind upstream.ErrKind, body, m
 		h.cfg.Pool.CooldownSoftRate(uid, jitterDur(wafCooldownBase), time.Time{}, "waf 403 block")
 	case upstream.ErrSessionDead:
 		h.cfg.Pool.Disable(uid, "12153 session dead")
+	case upstream.ErrAuthRevoked:
+		// 401 鉴权失效且 refresh 重试已耗尽（或 refresh 本身失败但未判 SessionDead）：
+		// 软冷却换号，不永久禁用——这份 token 可能重登后恢复（区别于 12153 的终态）。
+		// 若 refresh 失败被判 ErrSessionDead，则在 refresh 分支已 Disable，走不到这里。
+		h.cfg.Pool.CooldownSoftRate(uid, h.softCooldown(), time.Time{}, "auth revoked 401 (refresh exhausted)")
 	case upstream.ErrNotFound:
 		// 404 短冷却（软冷却），防雪崩。固定 notFoundCooldown，不随 soft_rate 退避：
 		// 偶发路径缺失不是限流信号，不该按限流惩罚升级。

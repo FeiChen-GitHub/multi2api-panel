@@ -1,6 +1,8 @@
 package upstream
 
 import (
+	"encoding/base64"
+	"encoding/json"
 	"net/http"
 	"regexp"
 	"testing"
@@ -57,4 +59,60 @@ func TestChatHeadersPreservesConversationID(t *testing.T) {
 // testAuth 返回最小的 CN 账号（ChatHeaders 会读 UID/凭证，nil 会解引用）。
 func testAuth() *auth.Auth {
 	return &auth.Auth{UID: "u1", AccessToken: "at"}
+}
+
+// TestChatHeadersIdentityHeaders 对齐官方 runIdentityHeaders：企业切换账号的
+// X-Auth-Method / X-Id-Source / X-Userinfo(base64) 必须注入，缺这些头会让上游
+// 网关层把企业会话判为 401 invalid_token。同时验证 X-Userinfo 解码后的字段。
+func TestChatHeadersIdentityHeaders(t *testing.T) {
+	c := &Client{}
+	a := &auth.Auth{
+		UID:          "u1",
+		AccessToken:  "at",
+		EnterpriseID: "ent-1",
+		Method:       "enterprise_switch",
+		IDSource:     "wecom",
+	}
+	req, _ := http.NewRequest(http.MethodPost, "https://example.com/v2/chat/completions", nil)
+	c.ChatHeaders(req, a, "", ChatMeta{})
+
+	if got := req.Header.Get("X-Auth-Method"); got != "enterprise_switch" {
+		t.Errorf("X-Auth-Method = %q, want enterprise_switch", got)
+	}
+	if got := req.Header.Get("X-Id-Source"); got != "wecom" {
+		t.Errorf("X-Id-Source = %q, want wecom", got)
+	}
+	ui := req.Header.Get("X-Userinfo")
+	if ui == "" {
+		t.Fatal("X-Userinfo missing")
+	}
+	raw, err := base64.StdEncoding.DecodeString(ui)
+	if err != nil {
+		t.Fatalf("X-Userinfo not base64: %v", err)
+	}
+	var info struct {
+		UIN         string `json:"uin"`
+		OwnerUIN    string `json:"owner_uin"`
+		IDSource    string `json:"id_source"`
+		TokenSource string `json:"token_source"`
+	}
+	if err := json.Unmarshal(raw, &info); err != nil {
+		t.Fatalf("X-Userinfo not JSON: %v (%s)", err, raw)
+	}
+	if info.UIN != "u1" || info.OwnerUIN != "ent-1" || info.IDSource != "wecom" || info.TokenSource != "enterprise_switch" {
+		t.Errorf("X-Userinfo payload = %+v", info)
+	}
+}
+
+// TestChatHeadersIdentityHeadersOmitted 纯个人号（无企业/身份元数据）不注入
+// X-Userinfo，避免发空身份声明（对齐官方条件 + 零回归）。
+func TestChatHeadersIdentityHeadersOmitted(t *testing.T) {
+	c := &Client{}
+	req, _ := http.NewRequest(http.MethodPost, "https://example.com/v2/chat/completions", nil)
+	c.ChatHeaders(req, testAuth(), "", ChatMeta{})
+	for _, h := range []string{"X-Auth-Method", "X-Id-Source", "X-Userinfo"} {
+		if got := req.Header.Get(h); got != "" {
+			t.Errorf("%s = %q, want omitted for personal account", h, got)
+		}
+	}
 }

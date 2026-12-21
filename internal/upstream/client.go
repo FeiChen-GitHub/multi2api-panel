@@ -45,6 +45,7 @@ const (
 	ErrImageInvalid                  // 图片请求格式/数据无效 → 请求级错误：不罚号、不轮转，末端透传原文
 	ErrUpstreamBusy                  // 6021「queue.full.title」渠道级容量满载（非账号问题）→ 不罚号、不轮转，末端 503 + upstream_busy
 	ErrClient                        // 其他 4xx / 业务错误
+	ErrAuthRevoked                   // 401 网关层鉴权失效（WWW-Authenticate invalid_token/revoked，body 是 APISIX HTML 无业务码）→ refresh + 同号重试，末端 401 诚实透传
 )
 
 func (k ErrKind) String() string {
@@ -79,6 +80,8 @@ func (k ErrKind) String() string {
 		return "channel_refused"
 	case ErrClient:
 		return "client"
+	case ErrAuthRevoked:
+		return "auth_revoked"
 	default:
 		return "none"
 	}
@@ -128,6 +131,55 @@ var softRateMarkers = []string{
 }
 
 var sessionDeadMarkers = []string{"Offline user session not found", "12153"}
+
+// authRevokedHeaderMarkers 网关层鉴权失效的响应头关键词（WWW-Authenticate: Bearer
+// error="invalid_token", error_description="Session has been revoked"）。上游 copilot
+// 网关（APISIX）在 accessToken 对应的服务端会话被吊销时用它给出**精确原因**，而 body
+// 是纯 HTML（"401 Authorization Required"），不含任何业务码——Classify 只看 body 会
+// 误归 ErrClient → 503，既不 refresh 也不重试。这些 marker 专门识别该形态。
+// 用小写比较覆盖上游大小写漂移；"invalid_token" / "revoked" 是 RFC 6750 bearer
+// error 标准值，语义唯一，不会与业务码误撞。
+var authRevokedHeaderMarkers = []string{"invalid_token", "revoked", "session has been revoked"}
+
+// IsAuthRevokedHeader 判定响应头是否为网关层 accessToken 鉴权失效（可 refresh 自愈）。
+// 只读 WWW-Authenticate，不外扩到其它头，避免误判。
+func IsAuthRevokedHeader(header http.Header) bool {
+	if header == nil {
+		return false
+	}
+	wa := strings.ToLower(header.Get("WWW-Authenticate"))
+	if wa == "" {
+		return false
+	}
+	for _, m := range authRevokedHeaderMarkers {
+		if strings.Contains(wa, m) {
+			return true
+		}
+	}
+	return false
+}
+
+// isGatewayAuthHTMLBody 判定 APISIX 401 HTML 错误页（body 无业务码的兜底形态）。
+// 与 IsAuthRevokedHeader 互补：某些网关路径不带 WWW-Authenticate，只能靠 body 特征。
+// 要求同时出现 401 页标志与网关标志，避免把普通业务 JSON 错误误判。
+func isGatewayAuthHTMLBody(body string) bool {
+	lower := strings.ToLower(body)
+	return strings.Contains(lower, "authorization required") &&
+		(strings.Contains(lower, "apisix") || strings.Contains(lower, "openresty"))
+}
+
+// ClassifyWithHeader 在 Classify 基础上叠加响应头维度的鉴权失效识别。
+// 判在 Classify 之前：网关层 401（WWW-Authenticate invalid_token/revoked 或
+// APISIX 401 HTML）是 accessToken 会话被吊销的信号，应走 refresh + 同号重试，
+// 而非 Classify 对纯 HTML body 的 ErrClient 兜底（对外伪装成 503）。
+// 非 401、非鉴权失效形态一律回落 Classify，零回归。
+func ClassifyWithHeader(status int, body string, header http.Header) ErrKind {
+	if status == http.StatusUnauthorized &&
+		(IsAuthRevokedHeader(header) || isGatewayAuthHTMLBody(body)) {
+		return ErrAuthRevoked
+	}
+	return Classify(status, body)
+}
 
 // isQueueFullBody 判定渠道级容量满载文案（6021 queue.full.title 家族）。
 // 该形态表明上游推理集群排队队列打满，与具体账号无关；换号在任何时刻都会撞
@@ -1250,9 +1302,10 @@ func (c *Client) ChatStreamContext(ctx context.Context, a *auth.Auth, body []byt
 				log.Printf("ERR: [upstream] chat_stream acct=%s: read body: %v", logfmt.Label(a.UID, a.Nickname), rerr)
 				return nil, 0, nil, fmt.Errorf("read body: %w", rerr)
 			}
-			kind := Classify(resp.StatusCode, string(raw))
-			log.Printf("WARN: [upstream] chat_stream acct=%s: upstream %d %s body=%s",
-				logfmt.Label(a.UID, a.Nickname), resp.StatusCode, kind, truncate(string(raw), 200))
+			kind := ClassifyWithHeader(resp.StatusCode, string(raw), resp.Header)
+			log.Printf("WARN: [upstream] chat_stream acct=%s: upstream %d %s body=%s www_auth=%s",
+				logfmt.Label(a.UID, a.Nickname), resp.StatusCode, kind, truncate(string(raw), 200),
+				truncate(resp.Header.Get("WWW-Authenticate"), 160))
 			// ≥400 直接返回（#119 后 global 单路径 /v2，chat 层无 fallback 链）。
 			// 分类一次、随 Kind 信封返回（含 Retry-After 头解析）：
 			// ErrNone 是防御分支（≥400 不应产生 None），返回原文让 handler 兜底。

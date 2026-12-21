@@ -82,6 +82,14 @@ type Auth struct {
 	// 顶层 device_token 也会被解析（与桌面端共用状态文件的部署方式）。
 	DeviceToken string
 
+	// Method / IDSource 企业身份元数据，对齐官方客户端 runIdentityHeaders 的
+	// auth.method（X-Auth-Method / X-Userinfo.token_source）与 account.idSource
+	// （X-Id-Source / X-Userinfo.id_source）。官方桌面端登录时随登录态一起下发，
+	// 缺这些头时上游可能把企业切换账号（token_source=enterprise_switch）的请求
+	// 判为鉴权失效。老文件两字段为空 → 不注入对应头，零回归。
+	Method   string // 落盘 auth.method（鉴权方式，如 enterprise_switch）
+	IDSource string // 落盘 account.idSource（身份来源）
+
 	// Trae 专属字段（provider==ProviderTrae 时有效）。字段名与落盘位置对照
 	// trae2api/internal/auth/auth.go：都放在嵌套形 auth 对象内。
 	//   ApiHost   ExchangeToken/GetUserInfo 的 host（如 https://api.trae.com.cn）
@@ -352,6 +360,12 @@ func (a *Auth) IsEnterpriseSession() bool {
 	return jwtTokenSource(a.AccessTokenValue()) == "enterprise_switch"
 }
 
+// JWTTokenSource 是 jwtTokenSource 的导出包装，供 upstream 构造 X-Auth-Method /
+// X-Userinfo 时兜底读取 token_source（auth 文件未落盘 method 字段的老账号）。
+func JWTTokenSource(token string) string {
+	return jwtTokenSource(token)
+}
+
 // jwtTokenSource 解出 JWT payload 中的 token_source 声明；非 JWT / 解码失败
 // 一律返回 ""（老 token 与非标准形态按无此声明处理，零回归）。先按无填充
 // base64url 解（JWT 标准），失败再试带填充形态（兼容非标准签发方）。
@@ -416,11 +430,13 @@ func Parse(raw []byte) (*Auth, error) {
 				ApiHost      string `json:"apiHost"`
 				MachineID    string `json:"machineId"`
 				DeviceID     string `json:"deviceId"`
+				Method       string `json:"method"`
 			} `json:"auth"`
 			Account struct {
 				UID          string `json:"uid"`
 				EnterpriseID string `json:"enterpriseId"`
 				Nickname     string `json:"nickname"`
+				IDSource     string `json:"idSource"`
 			} `json:"account"`
 			// DeviceToken 顶层 device_token（嵌套形与扁平形共用；手写时无需嵌进 auth 对象）。
 			DeviceToken string `json:"device_token"`
@@ -447,6 +463,8 @@ func Parse(raw []byte) (*Auth, error) {
 			ApiHost:      n.Auth.ApiHost,
 			MachineID:    n.Auth.MachineID,
 			DeviceID:     n.Auth.DeviceID,
+			Method:       n.Auth.Method,
+			IDSource:     n.Account.IDSource,
 		}
 	} else {
 		var f struct {
@@ -464,6 +482,8 @@ func Parse(raw []byte) (*Auth, error) {
 			ApiHost      string `json:"apiHost"`
 			MachineID    string `json:"machineId"`
 			DeviceID     string `json:"deviceId"`
+			Method       string `json:"method"`
+			IDSource     string `json:"idSource"`
 		}
 		if err := json.Unmarshal(raw, &f); err != nil {
 			return nil, fmt.Errorf("storage_parse_error: %w", err)
@@ -483,6 +503,8 @@ func Parse(raw []byte) (*Auth, error) {
 			ApiHost:      f.ApiHost,
 			MachineID:    f.MachineID,
 			DeviceID:     f.DeviceID,
+			Method:       f.Method,
+			IDSource:     f.IDSource,
 		}
 	}
 	if strings.TrimSpace(a.AccessToken) == "" {
@@ -533,6 +555,15 @@ func (a *Auth) SaveAtomic() error {
 		}
 		if a.DeviceID != "" {
 			authDoc["deviceId"] = a.DeviceID
+		}
+		// 企业身份元数据非空才写回 auth.method（对齐官方登录态形状）。
+		if a.Method != "" {
+			authDoc["method"] = a.Method
+		}
+	}
+	if accountDoc, ok := doc["account"].(map[string]any); ok {
+		if a.IDSource != "" {
+			accountDoc["idSource"] = a.IDSource
 		}
 	}
 	// provider 总是写回（空值归一化为 workbuddy）：把 provider 维度显式化，

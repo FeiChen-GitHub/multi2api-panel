@@ -264,3 +264,55 @@ func TestLoadDirDuplicateUIDWarning(t *testing.T) {
 		t.Errorf("expected WARN with both paths, got output: %s", string(raw))
 	}
 }
+
+// TestParseIdentityMetadata 企业身份元数据 method（auth.method）/ idSource
+// （account.idSource）在嵌套形与扁平形两种存储格式下都要解析出来，供上游构造
+// X-Auth-Method / X-Id-Source / X-Userinfo。
+func TestParseIdentityMetadata(t *testing.T) {
+	t.Run("nested", func(t *testing.T) {
+		raw := []byte(`{"auth":{"accessToken":"at","method":"enterprise_switch"},"account":{"uid":"u1","idSource":"wecom"}}`)
+		a, err := Parse(raw)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if a.Method != "enterprise_switch" || a.IDSource != "wecom" {
+			t.Errorf("nested: Method=%q IDSource=%q", a.Method, a.IDSource)
+		}
+	})
+	t.Run("flat", func(t *testing.T) {
+		raw := []byte(`{"accessToken":"at","uid":"u1","method":"enterprise_switch","idSource":"wecom"}`)
+		a, err := Parse(raw)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if a.Method != "enterprise_switch" || a.IDSource != "wecom" {
+			t.Errorf("flat: Method=%q IDSource=%q", a.Method, a.IDSource)
+		}
+	})
+}
+
+// TestSaveAtomicPreservesIdentityMetadata 身份元数据 SaveAtomic 写回后能被重新解析
+// （refresh 写回不能丢 method/idSource，否则后续请求缺身份头）。
+func TestSaveAtomicPreservesIdentityMetadata(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "auth.json")
+	a := &Auth{
+		AccessToken: "at", RefreshToken: "rt", UID: "u1",
+		EnterpriseID: "ent-1", Method: "enterprise_switch", IDSource: "wecom",
+		FilePath: path,
+	}
+	if err := a.SaveAtomic(); err != nil {
+		t.Fatal(err)
+	}
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	got, err := Parse(raw)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.Method != "enterprise_switch" || got.IDSource != "wecom" {
+		t.Errorf("roundtrip: Method=%q IDSource=%q", got.Method, got.IDSource)
+	}
+}

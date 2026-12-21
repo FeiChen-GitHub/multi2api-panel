@@ -4,7 +4,9 @@ package upstream
 
 import (
 	"crypto/sha256"
+	"encoding/base64"
 	"encoding/hex"
+	"encoding/json"
 	"net/http"
 	"strings"
 
@@ -230,6 +232,9 @@ func (c *Client) ChatHeaders(req *http.Request, a *auth.Auth, clientIP string, m
 	} else {
 		c.injectGlobalChatHeaders(req, a)
 	}
+	// 官方身份头族（X-Auth-Method / X-Id-Source / X-Userinfo）：企业切换账号的
+	// 会话校验依赖这些头，缺失会让上游网关层判 401 invalid_token。
+	c.injectIdentityHeaders(req, a)
 	// 用量归属头：默认伪造 WorkBuddy 桌面端指纹（client_name="SaaS" 还原旧行为）。
 	c.injectAttribution(req)
 	// 客户端 IP 透传（仅 PassthroughIP=true 且本次请求带 IP）。
@@ -238,6 +243,51 @@ func (c *Client) ChatHeaders(req *http.Request, a *auth.Auth, clientIP string, m
 	c.injectDeviceToken(req, a)
 	// 会话头族（对话/请求/消息/B3 链路），见 injectConversationHeaders。
 	c.injectConversationHeaders(req, meta)
+}
+
+// injectIdentityHeaders 注入官方客户端 runIdentityHeaders 的身份头族：
+// X-Auth-Method（auth.method）、X-Id-Source（account.idSource）、X-Userinfo
+// （base64 JSON，含 uin/owner_uin/id_source/token_source）。
+//
+// 对齐官方实现：仅当 uid 非空且（enterpriseId || idSource || method）任一存在时
+// 才发 X-Userinfo（官方同款条件），避免给纯个人号发空身份声明。三个字段各自
+// 非空时单独发对应头，老文件全空则一个都不发（零回归）。
+//
+// method 有两条来源：auth 文件的 method 字段（权威），缺失时回落 JWT 的
+// token_source 声明（官方 token 自带，登录流程未落盘 method 时仍能补上）。
+func (c *Client) injectIdentityHeaders(req *http.Request, a *auth.Auth) {
+	if a == nil {
+		return
+	}
+	method := a.Method
+	if method == "" {
+		method = auth.JWTTokenSource(a.AccessTokenValue())
+	}
+	idSource := a.IDSource
+	enterpriseID := a.EnterpriseID
+	if method != "" {
+		req.Header.Set("X-Auth-Method", method)
+	}
+	if idSource != "" {
+		req.Header.Set("X-Id-Source", idSource)
+	}
+	if a.UID == "" || (enterpriseID == "" && idSource == "" && method == "") {
+		return
+	}
+	info := struct {
+		UIN         string `json:"uin"`
+		OwnerUIN    string `json:"owner_uin,omitempty"`
+		IDSource    string `json:"id_source,omitempty"`
+		TokenSource string `json:"token_source,omitempty"`
+	}{
+		UIN:         a.UID,
+		OwnerUIN:    enterpriseID,
+		IDSource:    idSource,
+		TokenSource: method,
+	}
+	if raw, err := json.Marshal(info); err == nil {
+		req.Header.Set("X-Userinfo", base64.StdEncoding.EncodeToString(raw))
+	}
 }
 
 // injectGlobalChatHeaders global 账号（无企业 ID）的 chat 专属声明头，对齐 intl 项目
