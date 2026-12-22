@@ -1287,12 +1287,15 @@ func (h *Handler) chatCore(w http.ResponseWriter, r *http.Request, body []byte, 
 				log.Printf("WARN: [server] trae upstream acct=%s model=%s status=%d kind=%s body=%s",
 					logfmt.Label(acct.UID, acct.Nickname), bareModel, status, kind, logfmt.Truncate(errBody, 200))
 			}
-			// 401 网关层鉴权失效（accessToken 对应服务端会话被吊销）：对齐官方客户端
+			// 401 真实凭证吊销（accessToken 对应服务端会话被吊销）：对齐官方客户端
 			// refreshRunAuth —— 用 refreshToken 换一份新 token 后**同号重试一次**，而不是
 			// 当普通 4xx 换号、对外伪装成 503。每号每请求最多刷新一次，第二次命中不再
 			// 刷新（落常规失败路径），防「refresh 成功但新 token 仍被拒」无限循环。
 			// 只处理 WorkBuddy 账号：Trae 的 401 由其自身通道分类，不走这条。
-			if !isTrae && kind == upstream.ErrAuthRevoked && !authRevokedRetried[acct.Key()] {
+			// 边缘网关 HTML 401（APISIX/openresty）是请求形态被风控拒绝，归 ErrSoftRate
+			// 换号重试；这里再显式排斥一次，避免无谓轮换 RT 把 RT 链作废（PR #279 / 84afd97）。
+			if !isTrae && kind == upstream.ErrAuthRevoked &&
+				!upstream.IsEdgeHTML401(status, errBody) && !authRevokedRetried[acct.Key()] {
 				authRevokedRetried[acct.Key()] = true
 				log.Printf("WARN: [server] chat auth revoked acct=%s: 401WWW-Authenticate invalid_token/revoked, refreshing token (body=%s)",
 					logfmt.Label(acct.UID, acct.Nickname), logfmt.Truncate(errBody, 160))

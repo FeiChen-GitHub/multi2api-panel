@@ -135,10 +135,12 @@ type Config struct {
 	} `json:"global"`
 
 	CN struct {
-		// ChatBase 国内版 chat/模型目录上游 base 覆盖；空 = 回落内置默认
-		// https://copilot.tencent.com（internal/upstream.New 的 ChatBaseCN）。
-		// copilot.tencent.com 对海外出口（如 Clash 全局 + TUN）的 TLS 握手直接复位，
-		// CN 模型目录与对话全部 EOF；官方 WorkBuddy 桌面端已改用 https://www.workbuddy.cn，
+		// ChatBase 国内版 chat 专用上游 base 覆盖（只作用于 chat，不触碰 refresh /
+		// CLI 上报/差旅/任务等非 chat 接口）；
+		// 空 = chat 走内置默认 https://www.workbuddy.cn（对齐官方桌面端 PR #279 /
+		// 84afd97，ChatBaseCNChat），非 chat 接口仍走 https://copilot.tencent.com
+		// （ChatBaseCN）。copilot.tencent.com 对海外出口（如 Clash 全局 + TUN）的
+		// TLS 握手直接复位，官方 WorkBuddy 桌面端已改用 www.workbuddy.cn，
 		// 该域海外出口可达，/v2/chat/completions、/v3/config 与模型目录路径同构。
 		ChatBase string `json:"chat_base"`
 	} `json:"cn"`
@@ -155,9 +157,9 @@ type Config struct {
 		// 默认值已对齐官方 WorkBuddy 桌面形态（三段式），用户仍可配完全自定义值改写。
 		UserAgent string `json:"user_agent"`
 		// ClientVersion WorkBuddy 客户端版本段（出站 UA 的 `WorkBuddy/<ver>` 与归属头
-		// X-IDE-Version）。空 = 内置默认（对齐官方 5.5.4 分发包）。
+		// X-IDE-Version）。空 = 内置默认（对齐官方 5.8.3 桌面端）。
 		ClientVersion string `json:"client_version"`
-		// CliVersion 出站 UA 中 `CLI/<ver>` 段的版本。空 = 内置默认（官方内置 CLI 2.137.1）。
+		// CliVersion 出站 UA 中 `CLI/<ver>` 段的版本。空 = 内置默认（官方内置 CLI 2.161.0）。
 		CliVersion string `json:"cli_version"`
 		// ClientName 用量归属头取值（X-Product / X-IDE-Name / X-IDE-Type / X-IDE-Version）。
 		// 空 = 旧行为 X-Product="SaaS" 不设 X-IDE-*；配 "WorkBuddy" 则四头跟随。

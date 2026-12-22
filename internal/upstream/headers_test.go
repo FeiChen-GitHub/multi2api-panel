@@ -5,7 +5,6 @@ import (
 	"encoding/json"
 	"net/http"
 	"regexp"
-	"strings"
 	"testing"
 
 	"github.com/linguo2625469/workbuddy2api-panel/internal/auth"
@@ -93,8 +92,10 @@ func TestOfficialCNChatHeaders(t *testing.T) {
 	if !regexp.MustCompile(`^[0-9a-f]{32}$`).MatchString(get("X-Request-ID")) {
 		t.Errorf("X-Request-ID = %q, want 32 hex", get("X-Request-ID"))
 	}
-	if !strings.HasPrefix(get("User-Agent"), "WorkBuddy/") {
-		t.Errorf("User-Agent = %q, want WorkBuddy/*", get("User-Agent"))
+	// UA 对齐官方桌面端 5.8.3（PR #279 / 84afd97）：旧 5.5.4/2.137.1 与官方精简头
+	// 组合不一致，仍会被边缘网关判为「非真实客户端」并吊销会话。
+	if got := get("User-Agent"); got != "WorkBuddy/5.8.3 WorkBuddy/5.8.3 CLI/2.161.0" {
+		t.Errorf("User-Agent = %q, want official desktop 5.8.3/2.161.0", got)
 	}
 	// 官方 CN 不发的头一律不得出现（多带会被判非真实客户端 → 会话吊销）。
 	for _, h := range []string{
@@ -169,5 +170,38 @@ func TestChatHeadersIdentityHeadersOmitted(t *testing.T) {
 		if got := req.Header.Get(h); got != "" {
 			t.Errorf("%s = %q, want omitted for personal account", h, got)
 		}
+	}
+}
+
+// TestCNChatBaseMatchesOfficialDesktop 对齐 PR #279（84afd97）：CN chat 默认 host
+// 必须是 https://www.workbuddy.cn（与 officialCNChatHeaders 的 X-Domain 一致），
+// 而 CLI 上报/差旅域 ChatBaseCN 仍为 copilot.tencent.com，避免误伤非 chat 接口。
+// 仅注入 ChatBaseCN 的自定义构造（大量单测 mock）则回落 ChatBaseCN，保持兼容。
+func TestCNChatBaseMatchesOfficialDesktop(t *testing.T) {
+	c := New()
+	a := &auth.Auth{UID: "u1", AccessToken: "at", Domain: "www.workbuddy.cn"}
+	if got := c.chatBase(a); got != "https://www.workbuddy.cn" {
+		t.Errorf("CN chat base = %q, want https://www.workbuddy.cn", got)
+	}
+	if got := c.ChatBaseCN; got != "https://copilot.tencent.com" {
+		t.Errorf("CLI-domain ChatBaseCN = %q, want https://copilot.tencent.com", got)
+	}
+	if paths := c.chatPaths(a); len(paths) != 1 || paths[0] != "/v2/chat/completions" {
+		t.Errorf("CN chat paths = %v, want [/v2/chat/completions]", paths)
+	}
+	fallback := &Client{ChatBaseCN: "https://mock.example"}
+	if got := fallback.chatBase(a); got != "https://mock.example" {
+		t.Errorf("custom ChatBaseCN fallback = %q, want https://mock.example", got)
+	}
+	// 显式装配 cn.chat_base（哪怕等于默认 CLI 域）必须被完全尊重。
+	explicit := &Client{ChatBaseCN: defaultChatBaseCNCLI, ChatBaseCNChat: defaultChatBaseCNCLI}
+	if got := explicit.chatBase(a); got != defaultChatBaseCNCLI {
+		t.Errorf("explicit cn.chat_base = %q, want %q", got, defaultChatBaseCNCLI)
+	}
+	// cn.chat_base 显式切到 www.workbuddy.cn 时，refresh 端点仍留在 CLI/登录域，
+	// 否则刷新请求形态偏移会触发边缘风控吊销会话。
+	configured := &Client{ChatBaseCN: defaultChatBaseCNCLI, ChatBaseCNChat: "https://www.workbuddy.cn"}
+	if got := configured.refreshBase(a); got != defaultChatBaseCNCLI {
+		t.Errorf("CN refresh base = %q, want %q", got, defaultChatBaseCNCLI)
 	}
 }

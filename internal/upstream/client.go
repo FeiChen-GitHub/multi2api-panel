@@ -132,13 +132,12 @@ var softRateMarkers = []string{
 
 var sessionDeadMarkers = []string{"Offline user session not found", "12153"}
 
-// authRevokedHeaderMarkers 网关层鉴权失效的响应头关键词（WWW-Authenticate: Bearer
-// error="invalid_token", error_description="Session has been revoked"）。上游 copilot
-// 网关（APISIX）在 accessToken 对应的服务端会话被吊销时用它给出**精确原因**，而 body
-// 是纯 HTML（"401 Authorization Required"），不含任何业务码——Classify 只看 body 会
-// 误归 ErrClient → 503，既不 refresh 也不重试。这些 marker 专门识别该形态。
-// 用小写比较覆盖上游大小写漂移；"invalid_token" / "revoked" 是 RFC 6750 bearer
-// error 标准值，语义唯一，不会与业务码误撞。
+// authRevokedHeaderMarkers 真实 accessToken 会话吊销的响应头关键词
+// （WWW-Authenticate: Bearer error="invalid_token", error_description="Session has been revoked"）。
+// 注意：APISIX/openresty 边缘网关的 HTML 401 也可能带 invalid_token 头，但那是**请求形态**
+// 被风控拒绝，由 IsEdgeHTML401 优先归 ErrSoftRate；只有非边缘 HTML 形态才按本 marker
+// 触发 refresh + 同号重试。用小写比较覆盖上游大小写漂移；"invalid_token" / "revoked"
+// 是 RFC 6750 bearer error 标准值，语义唯一，不会与业务码误撞。
 var authRevokedHeaderMarkers = []string{"invalid_token", "revoked", "session has been revoked"}
 
 // IsAuthRevokedHeader 判定响应头是否为网关层 accessToken 鉴权失效（可 refresh 自愈）。
@@ -159,24 +158,39 @@ func IsAuthRevokedHeader(header http.Header) bool {
 	return false
 }
 
-// isGatewayAuthHTMLBody 判定 APISIX 401 HTML 错误页（body 无业务码的兜底形态）。
-// 与 IsAuthRevokedHeader 互补：某些网关路径不带 WWW-Authenticate，只能靠 body 特征。
-// 要求同时出现 401 页标志与网关标志，避免把普通业务 JSON 错误误判。
-func isGatewayAuthHTMLBody(body string) bool {
+// IsEdgeHTML401 判定 APISIX / openresty 边缘网关的 HTML 401 错误页
+// （`<title>401 Authorization Required</title>` + `openresty` / `Powered by APISIX`）。
+//
+// 与 TraeWorkAssistant PR #279（commit 84afd97）的 is_edge_html_401 对齐：
+// 这类 401 是**请求形态被上游风控拒绝**（多带官方不发的头 / host 与 X-Domain 不一致 /
+// UA 版本不匹配），不是账号凭证失效。必须与真实 invalid_token 区分——若判为
+// ErrAuthRevoked 会无谓轮换 refreshToken（甚至把 RT 链作废、永久禁用健康账号）。
+// 正确处置是按可重试限流（ErrSoftRate）换号/等待，根治靠对齐官方请求形态。
+// 即使响应同时带 `WWW-Authenticate: invalid_token`，边缘 HTML 401 也优先按此判定。
+func IsEdgeHTML401(status int, body string) bool {
+	if status != http.StatusUnauthorized {
+		return false
+	}
 	lower := strings.ToLower(body)
-	return strings.Contains(lower, "authorization required") &&
-		(strings.Contains(lower, "apisix") || strings.Contains(lower, "openresty"))
+	return strings.Contains(lower, "openresty") ||
+		strings.Contains(lower, "apisix") ||
+		strings.Contains(lower, "<html") ||
+		strings.Contains(lower, "authorization required")
 }
 
 // ClassifyWithHeader 在 Classify 基础上叠加响应头维度的鉴权失效识别。
-// 判在 Classify 之前：网关层 401（WWW-Authenticate invalid_token/revoked 或
-// APISIX 401 HTML）是 accessToken 会话被吊销的信号，应走 refresh + 同号重试，
-// 而非 Classify 对纯 HTML body 的 ErrClient 兜底（对外伪装成 503）。
-// 非 401、非鉴权失效形态一律回落 Classify，零回归。
+// 判在 Classify 之前，顺序：
+//  1. 边缘网关 HTML 401 → ErrSoftRate（请求形态风控，不 refresh、不禁用账号）；
+//  2. WWW-Authenticate invalid_token/revoked → ErrAuthRevoked（真实凭证失效，refresh + 同号重试）；
+//  3. 其余回落 Classify（零回归）。
 func ClassifyWithHeader(status int, body string, header http.Header) ErrKind {
-	if status == http.StatusUnauthorized &&
-		(IsAuthRevokedHeader(header) || isGatewayAuthHTMLBody(body)) {
-		return ErrAuthRevoked
+	if status == http.StatusUnauthorized {
+		if IsEdgeHTML401(status, body) {
+			return ErrSoftRate
+		}
+		if IsAuthRevokedHeader(header) {
+			return ErrAuthRevoked
+		}
 	}
 	return Classify(status, body)
 }
@@ -794,10 +808,10 @@ type Client struct {
 	UserAgent string
 
 	// ClientVersion WorkBuddy 客户端版本段（出站 UA 的 `WorkBuddy/<ver>` + X-IDE-Version）。
-	// 空 = 内置默认（对齐官方 5.5.4 分发包）。
+	// 空 = 内置默认（对齐官方 5.8.3 桌面端分发包）。
 	ClientVersion string
 
-	// CliVersion 出站 UA 中 `CLI/<ver>` 段版本。空 = 内置默认（官方内置 CLI 2.137.1）。
+	// CliVersion 出站 UA 中 `CLI/<ver>` 段版本。空 = 内置默认（官方内置 CLI 2.161.0）。
 	CliVersion string
 
 	// ClientName 用量归属头取值（X-Product / X-IDE-Name / X-IDE-Type / X-IDE-Version）。
@@ -814,6 +828,13 @@ type Client struct {
 
 	// DeviceTokenFile 设备 token 文件路径兜底（宿主落盘的桌面端 token，5 分钟读取缓存）。
 	DeviceTokenFile string
+
+	// ChatBaseCNChat CN 区 chat 专用上游 base（config cn.chat_base 装配期写入）。
+	// 对齐 TraeWorkAssistant PR #279（commit 84afd97）：官方桌面端 chat 走
+	// https://www.workbuddy.cn，而 CLI 上报/差旅等接口仍在 copilot.tencent.com
+	// （ChatBaseCN）。空 = 生产默认走官方 host；仅覆盖 ChatBaseCN 时回落 ChatBaseCN
+	// （兼容单测 mock 与自定义构造）。
+	ChatBaseCNChat string
 
 	ChatBaseCN    string
 	BillingBaseCN string
@@ -849,6 +870,13 @@ type Client struct {
 // 上报等渠道上游不落金额日志，只能靠比对余额覆盖。
 type CreditObserver func(uid string, credits int64)
 
+// defaultChatBaseCNCLI CN CLI 域（上报/差旅等非 chat 接口）默认 base；
+// defaultChatBaseCNOfficial CN chat 对齐官方桌面端的默认 host（PR #279 / 84afd97）。
+const (
+	defaultChatBaseCNCLI      = "https://copilot.tencent.com"
+	defaultChatBaseCNOfficial = "https://www.workbuddy.cn"
+)
+
 // New 生产默认值。Transport 由 newTransport() 集中构造（连接层加固：真正禁 h2 /
 // TLS 握手超时 / 短 keepalive 探测 / 失败清池，参数见 transport.go——吸收上游
 // kongjianguan 4 连击实测经验）。
@@ -857,8 +885,9 @@ func New() *Client {
 	c := &Client{
 		HTTP:          &http.Client{Timeout: 120 * time.Second, Transport: tr},
 		ChatHTTP:      &http.Client{Timeout: 0, Transport: tr}, // 无总时长；首字节由 ResponseHeaderTimeout 管
-		ChatBaseCN:    "https://copilot.tencent.com",
-		BillingBaseCN: "https://www.codebuddy.cn",
+		ChatBaseCN:     defaultChatBaseCNCLI,
+		ChatBaseCNChat: "", // 空 = CN chat 走 defaultChatBaseCNOfficial；config cn.chat_base 装配期显式写入
+		BillingBaseCN:  "https://www.codebuddy.cn",
 		WebBaseCN:     "https://www.workbuddy.cn",
 		// GlobalEnabled 缺省 true（与 config global.enabled 缺省 true 一致；纯 CN 部署行为不变：
 		// CN 账号恒判 cn，global base 只在 realm=global 的账号上被使用）。
@@ -945,7 +974,33 @@ func (c *Client) chatBase(a *auth.Auth) string {
 	if c.globalOn(a) {
 		return c.globalChatBase()
 	}
+	// 显式装配的 ChatBaseCNChat（config cn.chat_base）优先，完全尊重用户配置。
+	if c.ChatBaseCNChat != "" {
+		return c.ChatBaseCNChat
+	}
+	// 仅覆盖 ChatBaseCN 的场景（大量单测 mock / 自定义构造）保持既有语义；
+	// 生产默认（ChatBaseCN == 默认 CLI 域）时 CN chat 走官方桌面端 host
+	// www.workbuddy.cn（与 officialCNChatHeaders 的 X-Domain 一致，PR #279 / 84afd97），
+	// 而 CLI 上报/差旅等接口仍用 ChatBaseCN = copilot.tencent.com。
+	if c.ChatBaseCN == defaultChatBaseCNCLI {
+		return defaultChatBaseCNOfficial
+	}
 	return c.ChatBaseCN
+}
+
+// refreshBase 是 /v2/plugin/auth/token/refresh 的上游 base，与 chatBase 解耦。
+// 官方桌面端只有 chat 走 www.workbuddy.cn；token 刷新属于登录/CLI 域
+// （TraeWorkAssistant PR #279 中 WB_REFRESH_URL 固定在 www.codebuddy.cn）。
+// 若让 cn.chat_base 把 refresh 一并带到 www.workbuddy.cn，会让刷新请求形态偏移、
+// 触发上游边缘风控并吊销会话，因此 CN refresh 恒走 ChatBaseCN（默认 copilot.tencent.com）。
+func (c *Client) refreshBase(a *auth.Auth) string {
+	if c.globalOn(a) {
+		return c.globalChatBase()
+	}
+	if c.ChatBaseCN != "" {
+		return c.ChatBaseCN
+	}
+	return defaultChatBaseCNCLI
 }
 
 // prepareBody 组装出站请求体（脱敏开关由 Client.SanitizeFingerprints 控制）。
@@ -1162,7 +1217,7 @@ func (c *Client) refreshTokenOnce(a *auth.Auth) error {
 		return fmt.Errorf("no refreshToken")
 	}
 
-	endpoint := c.chatBase(a) + "/v2/plugin/auth/token/refresh"
+	endpoint := c.refreshBase(a) + "/v2/plugin/auth/token/refresh"
 	ctx, cancel := context.WithTimeout(context.Background(), refreshIOTimeout)
 	defer cancel()
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint, nil)

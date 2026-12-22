@@ -779,11 +779,14 @@ func saveConfig(raw []byte, path string, live *livecfg.Holder, p *pool.Pool, up 
 	return restartRequiredFields(newCfg), nil
 }
 
-// applyCNChatBase 把 config cn.chat_base 装配进上游 client；空则保留内置默认，
-// 老配置（无 cn 段）行为不变。
+// applyCNChatBase 把 config cn.chat_base 装配进 CN chat 专用 base；空则保留内置默认
+// （https://www.workbuddy.cn），老配置（无 cn 段）行为不变。
+// 只覆盖 ChatBaseCNChat，绝不覆盖 ChatBaseCN：后者同时承载 refresh（/v2/plugin/auth/
+// token/refresh）、CLI 上报/差旅/任务等非 chat 接口，官方只有 chat 走 www.workbuddy.cn，
+// 把整域切过去会让非 chat 请求形态偏移、触发上游边缘风控吊销会话（#278 后续复盘）。
 func applyCNChatBase(up *upstream.Client, cfg *Config) {
 	if cfg.CN.ChatBase != "" {
-		up.ChatBaseCN = cfg.CN.ChatBase
+		up.ChatBaseCNChat = cfg.CN.ChatBase
 	}
 }
 

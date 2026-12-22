@@ -695,10 +695,11 @@ func TestClassifyRealChannelRefusedBody(t *testing.T) {
 	}
 }
 
-// TestClassifyWithHeaderAuthRevoked 401 网关层鉴权失效识别：WWW-Authenticate 的
-// invalid_token/revoked 与 APISIX 401 HTML 都应归 ErrAuthRevoked（触发 refresh
-// 重试、末端 401 透传），而不是 Classify 对纯 HTML body 的 ErrClient 兜底。
-func TestClassifyWithHeaderAuthRevoked(t *testing.T) {
+// TestClassifyEdgeHTML401AndAuthRevoked 对齐 TraeWorkAssistant PR #279（84afd97）：
+// APISIX/openresty 边缘 HTML 401 是「请求形态被风控拒绝」而非 token 失效，
+// 归 ErrSoftRate（换号重试，不 refresh、不禁用健康账号）；只有非边缘 HTML 的
+// WWW-Authenticate invalid_token/revoked 才归 ErrAuthRevoked（refresh + 同号重试）。
+func TestClassifyEdgeHTML401AndAuthRevoked(t *testing.T) {
 	apisixHTML := `<html><head><title>401 Authorization Required</title></head>` +
 		`<body><center><h1>401 Authorization Required</h1></center><hr><center>openresty</center>` +
 		`<p><em>Powered by <a href="https://apisix.apache.org/">APISIX</a>.</em></p></body></html>`
@@ -715,9 +716,11 @@ func TestClassifyWithHeaderAuthRevoked(t *testing.T) {
 		hdr    http.Header
 		want   ErrKind
 	}{
-		{"WWW-Authenticate revoked + HTML body", 401, apisixHTML, revokedHdr, ErrAuthRevoked},
-		{"WWW-Authenticate invalid_token only", 401, apisixHTML, invalidTokenHdr, ErrAuthRevoked},
-		{"APISIX HTML body without header", 401, apisixHTML, nil, ErrAuthRevoked},
+		{"edge HTML 401 with revoked header", 401, apisixHTML, revokedHdr, ErrSoftRate},
+		{"edge HTML 401 with invalid_token header", 401, apisixHTML, invalidTokenHdr, ErrSoftRate},
+		{"edge HTML 401 without header", 401, apisixHTML, nil, ErrSoftRate},
+		{"real revoked header with business body", 401, `{"code":401,"msg":"token expired"}`, revokedHdr, ErrAuthRevoked},
+		{"real invalid_token header with plain body", 401, `unauthorized`, invalidTokenHdr, ErrAuthRevoked},
 		{"401 business body 12153 stays session_dead", 401, `{"code":12153,"msg":"offline"}`, nil, ErrSessionDead},
 		{"401 other body no header stays client", 401, `some error`, nil, ErrClient},
 		{"200 never auth revoked", 200, `ok`, revokedHdr, ErrNone},
@@ -729,7 +732,8 @@ func TestClassifyWithHeaderAuthRevoked(t *testing.T) {
 			}
 		})
 	}
-	// 原 Classify 签名不变：同样输入仍归 ErrClient（零回归保证）。
+	// 通用 Classify 签名与语义保持零回归（边缘 HTML 401 只在 chat 的
+	// ClassifyWithHeader 入口按 PR #279 分流，不影响 search / doJSON 等既有口径）。
 	if got := Classify(401, apisixHTML); got != ErrClient {
 		t.Errorf("Classify(401, apisixHTML)=%v want ErrClient (unchanged)", got)
 	}
