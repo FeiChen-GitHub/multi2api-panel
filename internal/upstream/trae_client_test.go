@@ -46,21 +46,23 @@ func TestTraeChatStreamSendsSOLORequest(t *testing.T) {
 	}
 	defer rc.Close()
 
-	if gotPath != TraeEpChat {
-		t.Fatalf("path = %q, want %q", gotPath, TraeEpChat)
+	if gotPath != TraeEpRawChat {
+		t.Fatalf("path = %q, want %q", gotPath, TraeEpRawChat)
 	}
 	if !strings.HasPrefix(gotAuth, "Cloud-IDE-JWT ") {
 		t.Fatalf("Authorization = %q, want Cloud-IDE-JWT prefix", gotAuth)
 	}
-	if gotMachine != "m-1" {
-		t.Fatalf("X-Machine-Id = %q, want m-1", gotMachine)
+	if gotMachine != traeChatMachineID(a) || !isHex64Lower(gotMachine) {
+		t.Fatalf("X-Machine-Id = %q, want derived 64-hex %q", gotMachine, traeChatMachineID(a))
 	}
 	var sent map[string]any
 	if err := json.Unmarshal([]byte(gotBody), &sent); err != nil {
 		t.Fatalf("request body not JSON: %v (%s)", err, gotBody)
 	}
-	if sent["function"] != TraeFunction || sent["stream"] != true || sent["config_name"] != "glm-5.2" {
-		t.Fatalf("SOLO body not rewritten: %s", gotBody)
+	if sent["function"] != traeRawDefaultChannel || sent["stream"] != true ||
+		sent["config_name"] != "glm-5.2" || sent["model_name"] != "glm-5.2__dev" ||
+		sent["config_source"] != float64(1) || sent["session_id"] == "" || sent["conversation_id"] == "" {
+		t.Fatalf("raw_chat v2 body not rewritten: %s", gotBody)
 	}
 }
 

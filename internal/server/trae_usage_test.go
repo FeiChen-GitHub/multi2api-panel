@@ -26,7 +26,7 @@ func traeUsageTestClient(t *testing.T, fixture string) *upstream.TraeClient {
 	tc.UgHost = "https://trae.fake"
 	tc.OAuthHost = "https://trae.fake"
 	fake := &http.Client{Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
-		if r.URL.Path != upstream.TraeEpChat {
+		if r.URL.Path != upstream.TraeEpRawChat {
 			t.Logf("unexpected trae request path: %s", r.URL.Path)
 		}
 		return &http.Response{

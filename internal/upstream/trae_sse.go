@@ -45,13 +45,15 @@ func (e *TraeStreamError) Error() string {
 }
 
 // Kind 把 SOLO 流内业务码映射到本项目统一的 ErrKind（DESIGN §6.4）。
-// 1005/4008 = 权益/配额不足 → 硬冷却；4011 = 限流 → 软冷却；其余按客户端错误。
+// 1005/4008 = 权益/配额不足 → 硬冷却；
+// 4011 = 设备/身份校验失败（文案伪装成限流，实测与额度无关）→ ErrChannelRefused，
+// 不软冷却、不罚账号，避免反复撞同一风控；其余按客户端错误。
 func (e *TraeStreamError) Kind() ErrKind {
 	switch e.Code {
 	case 1005, 4008:
 		return ErrHardCredit
 	case 4011:
-		return ErrSoftRate
+		return ErrChannelRefused
 	default:
 		return ErrClient
 	}

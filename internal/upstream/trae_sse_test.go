@@ -121,8 +121,8 @@ func TestTraeStreamToOpenAIReportsErrorAndTerminates(t *testing.T) {
 	if got == nil {
 		t.Fatal("onErr was not called for event:error")
 	}
-	if got.Kind() != ErrSoftRate {
-		t.Fatalf("Kind() = %v, want ErrSoftRate (4011)", got.Kind())
+	if got.Kind() != ErrChannelRefused {
+		t.Fatalf("Kind() = %v, want ErrChannelRefused (4011)", got.Kind())
 	}
 	if !strings.Contains(rec.Body.String(), "data: [DONE]") {
 		t.Fatalf("stream must still terminate with [DONE]:\n%s", rec.Body.String())

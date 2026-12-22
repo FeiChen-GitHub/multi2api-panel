@@ -1,7 +1,7 @@
 // trae_client.go TRAE SOLO 上游客户端（ChatClient 实现）。
 //
 // 端点/头/常量对照 trae2api（internal/upstream/constants.go、headers.go、client.go，已核实）：
-//   - 对话：POST {AgentHost}/api/agent/v3/llm_utils_chat（请求体经 TraePrepareBody 改写）
+//   - 对话：POST {AgentHost}/api/ide/v2/llm_raw_chat（请求体经 TraePrepareRawBody 改写，见 trae_raw.go）
 //   - 模型：POST {AgentHost}/api/ide/v1/get_detail_param
 //   - 刷新：POST {OAuthHost}/cloudide/api/v3/trae/oauth/ExchangeToken
 //   - 签到：POST {UgHost}/trae/api/v2/ug/checkin_credits/{status,claim}
@@ -50,6 +50,7 @@ const (
 	traeOSVersion           = "macOS 15.7.4"
 	traeDeviceBrand         = "Apple"
 
+	// TraeEpChat 旧版 SOLO 对话端点（0.1.52），实测对任意设备头恒回 4011，仅保留兼容。
 	TraeEpChat          = "/api/agent/v3/llm_utils_chat"
 	TraeEpModels        = "/api/ide/v1/get_detail_param"
 	TraeEpExchange      = "/cloudide/api/v3/trae/oauth/ExchangeToken"
@@ -134,11 +135,14 @@ func traeSOLOHeadersWith(req *http.Request, a *auth.Auth, stream bool, ideVer, i
 	req.Header.Set("X-OS-Version", traeOSVersion)
 	req.Header.Set("X-Device-Brand", traeDeviceBrand)
 	req.Header.Set("Request-Traffic-Type", "prod")
-	if a.MachineID != "" {
-		req.Header.Set("X-Machine-Id", a.MachineID)
+	// 对话端点与模型目录端点只接受 uid 派生的 15 位纯数字设备号与 64 位小写 hex
+	// 机器码；登录/签到的 16 位数字 deviceId + 32 位 hex machineId 会触发 HTTP 200
+	// + SSE code=4011（伪装成限流，见 dsh-our-free-model #1169/#1178）。
+	if mid := traeChatMachineID(a); mid != "" {
+		req.Header.Set("X-Machine-Id", mid)
 	}
-	if a.DeviceID != "" {
-		req.Header.Set("X-Device-Id", a.DeviceID)
+	if did := traeChatDeviceID(a); did != "" {
+		req.Header.Set("X-Device-Id", did)
 	}
 }
 
@@ -210,6 +214,10 @@ func TraeClassify(status int, body string) ErrKind {
 	if strings.Contains(body, "1005") || strings.Contains(body, "4008") {
 		return ErrHardCredit
 	}
+	// HTTP 200 内嵌 4011 是设备/身份校验失败（文案伪装成限流），不当软冷却。
+	if status < 400 && strings.Contains(body, `"code":4011`) {
+		return ErrChannelRefused
+	}
 	switch {
 	case status == http.StatusUnauthorized:
 		return ErrSessionDead
@@ -261,11 +269,12 @@ func (c *TraeClient) ChatStream(ctx context.Context, a *auth.Auth, body []byte, 
 	if ch == ChannelWork {
 		return c.chatStreamWork(ctx, a, body)
 	}
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, c.AgentHost+TraeEpChat, bytes.NewReader(TraePrepareBody(body)))
+	rawBody, channel := c.TraePrepareRawBody(ctx, a, body)
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, c.AgentHost+TraeEpRawChat, bytes.NewReader(rawBody))
 	if err != nil {
 		return nil, 0, nil, err
 	}
-	traeSOLOHeaders(req, a, true)
+	traeRawChatHeaders(req, a, channel)
 	hc := c.HTTP
 	if c.StreamHTTP != nil {
 		hc = c.StreamHTTP

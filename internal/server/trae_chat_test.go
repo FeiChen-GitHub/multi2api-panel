@@ -265,7 +265,7 @@ func TestChatTraeWorkDisabled(t *testing.T) {
 		switch r.URL.Path {
 		case upstream.TraeEpCreateAgentTask:
 			workHits++
-		case upstream.TraeEpChat:
+		case upstream.TraeEpRawChat:
 			soloHits++
 		}
 		return &http.Response{StatusCode: 200, Header: http.Header{}, Body: io.NopCloser(strings.NewReader(traeSOLOFixture))}, nil
@@ -324,7 +324,7 @@ func TestChatTraeWorkModelRoutesToWorkChannel(t *testing.T) {
 		case upstream.TraeEpCreateAgentTask:
 			workHits++
 			return &http.Response{StatusCode: 200, Header: http.Header{}, Body: io.NopCloser(strings.NewReader(traeSOLOFixture))}, nil
-		case upstream.TraeEpChat:
+		case upstream.TraeEpRawChat:
 			soloHits++
 			return &http.Response{StatusCode: 200, Header: http.Header{}, Body: io.NopCloser(strings.NewReader(traeSOLOFixture))}, nil
 		default:
@@ -358,7 +358,7 @@ func TestChatTraeFallsBackToWorkOnPlanLimit(t *testing.T) {
 	tc := upstream.NewTraeClient()
 	tc.HTTP = &http.Client{Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
 		switch r.URL.Path {
-		case upstream.TraeEpChat:
+		case upstream.TraeEpRawChat:
 			soloHits++
 			return &http.Response{
 				StatusCode: 400,
@@ -594,7 +594,7 @@ func TestTraeWorkUsageRecordedWithoutCredit(t *testing.T) {
 	tc := upstream.NewTraeClient()
 	tc.HTTP = &http.Client{Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
 		body := workSSE
-		if r.URL.Path == upstream.TraeEpChat {
+		if r.URL.Path == upstream.TraeEpRawChat {
 			// Work 成功后异步探测 work_credits；给一个合法快照，避免测试日志噪音。
 			body = "data: {\"cn_credits_remain_info\":{\"ide_credits\":1,\"work_credits\":2}}\n\n"
 		}

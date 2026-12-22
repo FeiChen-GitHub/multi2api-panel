@@ -49,7 +49,14 @@ func (h *Handler) applyTraeStreamError(acct *auth.Auth, model string, se *upstre
 		h.cfg.Pool.CooldownSoftRate(acct.UID, h.softCooldown(), time.Time{}, "trae 限流: "+se.Error())
 	case upstream.ErrSessionDead:
 		h.cfg.Pool.Disable(acct.UID, "trae session dead")
+	case upstream.ErrChannelRefused:
+		// 4011 设备/身份校验失败（文案伪装成限流），不是账号额度或限流问题：
+		// 不冷却、不喂熔断，避免全池反复撞同一风控。
 	default:
+		if se.Code == 3003 {
+			// raw_chat v2 模型/通道失配：清目录缓存，下次请求重新拉 batch_get_detail_param。
+			upstream.TraeInvalidateRawCatalog(acct)
+		}
 		h.cfg.Pool.NoteError(acct.UID)
 	}
 	log.Printf("WARN: [server] trae stream acct=%s model=%s code=%d kind=%s message=%s",

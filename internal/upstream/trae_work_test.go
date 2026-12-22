@@ -128,7 +128,7 @@ func TestTraeChatStreamSOLOStaysOnAgentHost(t *testing.T) {
 		t.Fatalf("ChatStream: %v", err)
 	}
 	defer rc.Close()
-	if gotHost != "trae-api-cn.mchost.guru" || gotPath != TraeEpChat {
+	if gotHost != "trae-api-cn.mchost.guru" || gotPath != TraeEpRawChat {
 		t.Fatalf("solo host/path = %q/%q", gotHost, gotPath)
 	}
 }
