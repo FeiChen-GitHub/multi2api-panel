@@ -246,3 +246,20 @@ func TestResponsesWriterOutputIndexUniqueAcrossItemKinds(t *testing.T) {
 		}
 	}
 }
+
+// issue #280：上游 finish_reason=length 时 Responses 出口标 incomplete，
+// 不得以 completed 伪装自然结束，客户端据此触发续写。
+func TestResponsesWriterTruncatedIncomplete(t *testing.T) {
+	for _, fr := range []string{"length", "max_tokens"} {
+		rr := httptest.NewRecorder()
+		rw := NewResponsesWriter(rr, nil)
+		_, _ = rw.Write([]byte(`data: {"id":"c1","choices":[{"delta":{"content":"半截"}}]}` + "\n\n"))
+		_, _ = rw.Write([]byte(`data: {"id":"c1","choices":[{"delta":{},"finish_reason":"` + fr + `"}]}` + "\n\n"))
+		_, _ = rw.Write([]byte(sseDone()))
+		out := rr.Body.String()
+		if !strings.Contains(out, `"status":"incomplete"`) ||
+			!strings.Contains(out, `"incomplete_details":{"reason":"max_output_tokens"}`) {
+			t.Errorf("finish_reason=%q missing incomplete status:/n%s", fr, out)
+		}
+	}
+}

@@ -22,10 +22,10 @@ import (
 // 任务开关用「禁用」命名而非「启用」：零值 Config 即四类任务都启用（hours 回落默认），
 // 与引入开关前的行为逐字一致（老调用方/老测试无需改动）。
 type Config struct {
-	Pool           *pool.Pool
-	Upstream       *upstream.Client
+	Pool     *pool.Pool
+	Upstream *upstream.Client
 	// Dispatcher 多 provider 分发器（可选）。nil 时 clientFor 退化为 WorkBuddy 客户端。
-	Dispatcher *upstream.Dispatcher
+	Dispatcher     *upstream.Dispatcher
 	CheckinHours   []int // 默认 [9, 21]
 	TravelHours    []int // 默认 [9,21]：一趟派出 + 一趟领奖闭环
 	ActivityHours  []int // 默认 [10]
@@ -758,6 +758,13 @@ func (s *Scheduler) RunBalanceRefreshNow() {
 		wg.Add(1)
 		go func(a *auth.Auth, uid string) {
 			defer wg.Done()
+			// 单账号 panic 不得带崩整个进程；同 tick 其余账号照常刷新。
+			defer func() {
+				if r := recover(); r != nil {
+					log.Printf("WARN: [scheduler] balance refresh acct=%s panic (已捕获): %v",
+						logfmt.Label(uid, a.Nickname), r)
+				}
+			}()
 			if a.Provider() == auth.ProviderTrae {
 				// Trae 额度来源是 ide_user_ent_usage（账号级），没有 wb 的到期分桶。
 				client := s.clientFor(auth.ProviderTrae)
@@ -790,10 +797,22 @@ func (s *Scheduler) RunBalanceRefreshNow() {
 				EarliestRemaining: earliestRemaining,
 				ExpiryBuckets:     poolExpiryBuckets(buckets),
 			})
-			}(a, st.UID)
+		}(a, st.UID)
 	}
 	wg.Wait()
 	s.lastBalanceRefresh.Store(time.Now().UnixNano())
+}
+
+// safeRun 后台周期任务单轮的 panic 防护（吸收 954d87d1 A4）：
+// 深层 panic 记录 WARN 后返回，保证 ticker 循环继续，不会静默死亡导致
+// 余额/探针/清扫指标永久停更。
+func safeRun(name string, fn func()) {
+	defer func() {
+		if r := recover(); r != nil {
+			log.Printf("WARN: [scheduler] %s panic (已捕获，继续后台循环): %v", name, r)
+		}
+	}()
+	fn()
 }
 
 // StartBalanceRefresh 后台周期性余额刷新（独立 ticker goroutine，ctx 取消即停）。
@@ -809,7 +828,7 @@ func (s *Scheduler) StartBalanceRefresh(ctx context.Context, interval time.Durat
 		// 启动即刷一轮：进程重启（含升级到带按日批次的版本）后旧 state 可能没有
 		// credits_expiry_buckets；不等第一个 ticker，首页快照就能拿到与「检查」
 		// 同口径的完整数据，避免升级后前 5 分钟仍显示旧口径。
-		s.RunBalanceRefreshNow()
+		safeRun("balance refresh", s.RunBalanceRefreshNow)
 		var logged time.Duration
 		for {
 			cur := time.Duration(s.balanceInterval.Load())
@@ -834,7 +853,7 @@ func (s *Scheduler) StartBalanceRefresh(ctx context.Context, interval time.Durat
 			case <-s.rearmBalance:
 				timer.Stop() // 间隔已变：立刻按新值重算
 			case <-timer.C:
-				s.RunBalanceRefreshNow()
+				safeRun("balance refresh", s.RunBalanceRefreshNow)
 			}
 		}
 	}()
@@ -877,12 +896,14 @@ func (s *Scheduler) StartTaskSweep(ctx context.Context, interval time.Duration) 
 			case <-s.rearmSweep:
 				timer.Stop() // 间隔已变：立刻按新值重算
 			case <-timer.C:
-				s.schedMu.Lock()
-				hook := s.cfg.TaskSweepHook
-				s.schedMu.Unlock()
-				if hook != nil {
-					hook()
-				}
+				safeRun("task sweep", func() {
+					s.schedMu.Lock()
+					hook := s.cfg.TaskSweepHook
+					s.schedMu.Unlock()
+					if hook != nil {
+						hook()
+					}
+				})
 			}
 		}
 	}()

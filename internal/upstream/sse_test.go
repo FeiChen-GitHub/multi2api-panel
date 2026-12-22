@@ -1252,3 +1252,36 @@ func TestStreamWithoutMarkupRepairIsUnchanged(t *testing.T) {
 		t.Fatalf("未声明 tools 时输出被改动\nbase=%s\ngot =%s", base.Body.String(), disabled.Body.String())
 	}
 }
+
+// issue #280（吸收 6152137a）：安静 EOF（无 [DONE]）但有 payload → finish_reason=length；
+// 正常 [DONE] 收尾仍透传上游 finish_reason。
+func TestAggregateQuietEOFMarksLength(t *testing.T) {
+	cases := []string{
+		"data: {\"id\":\"c1\",\"choices\":[{\"delta\":{\"content\":\"半截\"}}]}\n\n",
+		"data: {\"id\":\"c1\",\"choices\":[{\"delta\":{\"reasoning_content\":\"想一半\"}}]}\n\n",
+		"data: {\"id\":\"c1\",\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"call_1\",\"function\":{\"name\":\"run\",\"arguments\":\"{}\"}}]}}]}\n\n",
+	}
+	for _, in := range cases {
+		resp, err := Aggregate(strings.NewReader(in))
+		if err != nil {
+			t.Fatalf("quiet EOF must not error: %v", err)
+		}
+		ch := resp["choices"].([]any)[0].(map[string]any)
+		if ch["finish_reason"] != "length" {
+			t.Errorf("finish_reason = %v, want length for %q", ch["finish_reason"], in)
+		}
+	}
+	for _, fr := range []string{"stop", "length"} {
+		in := "data: {\"id\":\"c1\",\"choices\":[{\"delta\":{\"content\":\"完整\"}}]}\n\n" +
+			"data: {\"id\":\"c1\",\"choices\":[{\"delta\":{},\"finish_reason\":\"" + fr + "\"}]}\n\n" +
+			"data: [DONE]\n\n"
+		resp, err := Aggregate(strings.NewReader(in))
+		if err != nil {
+			t.Fatalf("normal done must not error: %v", err)
+		}
+		ch := resp["choices"].([]any)[0].(map[string]any)
+		if ch["finish_reason"] != fr {
+			t.Errorf("finish_reason = %v, want %v (normal done)", ch["finish_reason"], fr)
+		}
+	}
+}

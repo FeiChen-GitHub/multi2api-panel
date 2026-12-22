@@ -244,6 +244,13 @@ func Aggregate(r io.Reader) (map[string]any, error) {
 			message["tool_calls"] = calls
 		}
 	}
+	// issue #280（吸收 6152137a）：安静 EOF——未收到 data: [DONE]、无读错误
+	// （读错误已在上方直接返回）、且已产出有效 payload（正文/推理/工具）→
+	// 上游半截截断，finish_reason 标 length 触发客户端续写，不得以缺省 stop
+	// 伪装自然结束；零内容安静 EOF 维持 stop（空流由 errEmptyStream 兜底）。
+	if !sawDone && (content.Len() > 0 || reasoning.Len() > 0 || len(toolOrder) > 0) {
+		finishReason = "length"
+	}
 	resp := map[string]any{
 		"id":      id,
 		"object":  "chat.completion",

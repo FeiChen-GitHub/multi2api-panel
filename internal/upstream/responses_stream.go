@@ -55,12 +55,13 @@ type ResponsesWriter struct {
 	started  bool
 	finished bool
 
-	text     *responsesItem // message item
-	reason   *responsesItem // reasoning item
-	tools    map[int]*responsesItem
-	toolKeys []int
-	usage    map[string]any
-	lastErr  string
+	text      *responsesItem // message item
+	reason    *responsesItem // reasoning item
+	tools     map[int]*responsesItem
+	toolKeys  []int
+	usage     map[string]any
+	lastErr   string
+	truncated bool // 上游 finish_reason=length/max_tokens（issue #280 截断语义）
 
 	pending []byte           // Write 边界之外的分帧缓冲
 	out     []byte           // 待写出的事件字节
@@ -283,6 +284,10 @@ func (rw *ResponsesWriter) consumeChunk(obj map[string]any) {
 	}
 
 	if fr, ok := choice["finish_reason"].(string); ok && fr != "" {
+		// issue #280：截断收尾不得以 completed 伪装自然结束。
+		if fr == "length" || fr == "max_tokens" {
+			rw.truncated = true
+		}
 		rw.closeOpenItems()
 	}
 }
@@ -448,6 +453,12 @@ func (rw *ResponsesWriter) finish() {
 	resp := map[string]any{
 		"id": rw.respID, "object": "response", "status": "completed",
 		"output": rw.outputItems(),
+	}
+	if rw.truncated {
+		// issue #280：OpenAI Responses 协议用 status=incomplete +
+		// incomplete_details.reason=max_output_tokens 表达截断，客户端据此续写。
+		resp["status"] = "incomplete"
+		resp["incomplete_details"] = map[string]any{"reason": "max_output_tokens"}
 	}
 	if rw.usage != nil {
 		resp["usage"] = rw.usage

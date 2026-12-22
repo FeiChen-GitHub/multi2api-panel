@@ -724,6 +724,14 @@ func TestClassifyEdgeHTML401AndAuthRevoked(t *testing.T) {
 		{"401 business body 12153 stays session_dead", 401, `{"code":12153,"msg":"offline"}`, nil, ErrSessionDead},
 		{"401 other body no header stays client", 401, `some error`, nil, ErrClient},
 		{"200 never auth revoked", 200, `ok`, revokedHdr, ErrNone},
+		// 审查收紧（668c6adf）：JSON 401 孤立引用网关词/<html> 不得误判 SoftRate，
+		// 否则真实 token 失效被改判 SoftRate、丢失 refresh 自愈窗口。
+		{"JSON 401 mentioning APISIX stays auth revoked", 401,
+			`{"code":401,"message":"Authorization required for this resource (APISIX)"}`, revokedHdr, ErrAuthRevoked},
+		{"JSON 401 mentioning html stays auth revoked", 401,
+			`{"code":401,"message":"upstream returned <html> error page"}`, revokedHdr, ErrAuthRevoked},
+		{"doctype HTML 401 nginx default title is edge", 401,
+			`<!DOCTYPE html><head><title>401 Authorization Required</title></head><body>nginx</body>`, revokedHdr, ErrSoftRate},
 	}
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {
@@ -731,6 +739,27 @@ func TestClassifyEdgeHTML401AndAuthRevoked(t *testing.T) {
 				t.Errorf("ClassifyWithHeader(%d, %q, %v)=%v want %v", c.status, c.body, c.hdr, got, c.want)
 			}
 		})
+	}
+	// 直接校验 IsEdgeHTML401 的双特征边界（非 401 / 纯关键词 / 缺文档特征）。
+	edgeCases := []struct {
+		name   string
+		status int
+		body   string
+		want   bool
+	}{
+		{"APISIX HTML", 401, apisixHTML, true},
+		{"nginx title HTML", 401, `<html><head><title>401 Authorization Required</title></head>`, true},
+		{"doctype HTML + gateway", 401, `<!doctype html><hr><center>openresty</center>`, true},
+		{"non-401", 403, apisixHTML, false},
+		{"bare openresty without html", 401, `openresty`, false},
+		{"bare authorization required without html", 401, `401 Authorization Required`, false},
+		{"json with gateway words", 401, `{"msg":"APISIX openresty authorization required"}`, false},
+		{"html without gateway or title", 401, `<html><body>nope</body></html>`, false},
+	}
+	for _, c := range edgeCases {
+		if got := IsEdgeHTML401(c.status, c.body); got != c.want {
+			t.Errorf("IsEdgeHTML401(%d, %q)=%v want %v", c.status, c.body, got, c.want)
+		}
 	}
 	// 通用 Classify 签名与语义保持零回归（边缘 HTML 401 只在 chat 的
 	// ClassifyWithHeader 入口按 PR #279 分流，不影响 search / doJSON 等既有口径）。

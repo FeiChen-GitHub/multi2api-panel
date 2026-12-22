@@ -674,7 +674,6 @@ func TestPausedVsDisabledTaskParticipation(t *testing.T) {
 	}
 }
 
-
 // TestPausedStillTravels 暂停号照常跑旅行：旅行是纯 RPC（状态/派出/领奖 +
 // 领养前置上报），不发模型对话，与「让位防风控」不冲突——唯一被跳过的
 // 对话类任务只有夜猫子（RunNightChats 真实 ChatStream）。
@@ -693,5 +692,15 @@ func TestPausedStillTravels(t *testing.T) {
 	s.RunTravelNow()
 	if got := f.travelCalls.Load(); got != 2 {
 		t.Errorf("travel status calls=%d want 2（u1 + 暂停号 u2 照常旅行）", got)
+	}
+}
+
+// 后台周期任务单轮 panic 防护：捕获后循环可继续，不把进程带崩。
+func TestSafeRunRecoversPanic(t *testing.T) {
+	safeRun("unit-test-panic", func() { panic("boom") })
+	called := false
+	safeRun("unit-test-after", func() { called = true })
+	if !called {
+		t.Fatal("safeRun must keep subsequent ticks alive after a panic")
 	}
 }

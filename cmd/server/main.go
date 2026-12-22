@@ -592,6 +592,13 @@ func main() {
 // 失败处理：单域失败只记 WARN（不阻塞、不致命——后续懒触发仍会补上）；global 域
 // 仅在其路由开关开启时预热（逃生门关锁时按 CN 处理，无需探测）。
 func warmModelRates(ctx context.Context, up *upstream.Client, p *pool.Pool) {
+	// 后台 goroutine 的 panic 防护（吸收 954d87d1 A4）：预热深层 panic 不能带崩
+	// 主进程，记 WARN 后由后续懒触发补齐倍率表。
+	defer func() {
+		if r := recover(); r != nil {
+			log.Printf("WARN: [upstream] warm model rates panic (已捕获): %v", r)
+		}
+	}()
 	// 预热不得拖住进程退出：ctx 取消（SIGINT/SIGTERM）时立刻放弃剩余域。
 	if ctx.Err() != nil {
 		return

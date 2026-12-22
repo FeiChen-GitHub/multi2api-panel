@@ -1287,6 +1287,11 @@ func (h *Handler) chatCore(w http.ResponseWriter, r *http.Request, body []byte, 
 				log.Printf("WARN: [server] trae upstream acct=%s model=%s status=%d kind=%s body=%s",
 					logfmt.Label(acct.UID, acct.Nickname), bareModel, status, kind, logfmt.Truncate(errBody, 200))
 			}
+			// 401 风暴识别（issue #278 P2-5）：refresh 成功后 120s 内再次 401 →
+			// 疑似会话吊销/风控，打显式 WARN 归因（24h 防重），不额外改变现有轮转策略。
+			if status == http.StatusUnauthorized && !isTrae {
+				authStorm.detect401(acct.Key(), logfmt.Label(acct.UID, acct.Nickname), time.Now())
+			}
 			// 401 真实凭证吊销（accessToken 对应服务端会话被吊销）：对齐官方客户端
 			// refreshRunAuth —— 用 refreshToken 换一份新 token 后**同号重试一次**，而不是
 			// 当普通 4xx 换号、对外伪装成 503。每号每请求最多刷新一次，第二次命中不再
@@ -1321,6 +1326,7 @@ func (h *Handler) chatCore(w http.ResponseWriter, r *http.Request, body []byte, 
 					log.Printf("ERR: [server] chat auth-revoked refresh acct=%s: save auth failed: %v",
 						logfmt.Label(acct.UID, acct.Nickname), serr)
 				}
+				authStorm.noteRefreshOK(acct.Key(), time.Now())
 				forcedAcct = acct
 				delete(tried, acct.Key())
 				fail(acct.Key())

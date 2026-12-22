@@ -88,6 +88,54 @@ func TestWriteResponsesErrorShape(t *testing.T) {
 	}
 }
 
+// 非流式 Responses 思考链投影（吸收 3ad7a203）：reasoning item 必须置于 message 之前。
+func TestChatCompletionToResponseReasoning(t *testing.T) {
+	out := chatCompletionToResponse(map[string]any{
+		"id": "chatcmpl-r1",
+		"choices": []any{map[string]any{
+			"message": map[string]any{
+				"role": "assistant", "reasoning_content": "先想", "content": "答",
+			},
+			"finish_reason": "stop",
+		}},
+	})
+	outs := out["output"].([]any)
+	if len(outs) != 2 {
+		t.Fatalf("output len = %d, want 2: %#v", len(outs), outs)
+	}
+	rs := outs[0].(map[string]any)
+	if rs["type"] != "reasoning" || rs["status"] != "completed" {
+		t.Fatalf("item[0] = %#v", rs)
+	}
+	part := rs["content"].([]any)[0].(map[string]any)
+	if part["type"] != "reasoning_text" || part["text"] != "先想" {
+		t.Fatalf("reasoning content = %#v", part)
+	}
+	msg := outs[1].(map[string]any)
+	if msg["type"] != "message" {
+		t.Fatalf("item[1] = %#v, want message", msg)
+	}
+}
+
+// issue #280 截断语义：finish_reason=length 不得伪装 completed。
+func TestChatCompletionToResponseTruncated(t *testing.T) {
+	for _, fr := range []string{"length", "max_tokens"} {
+		out := chatCompletionToResponse(map[string]any{
+			"id": "chatcmpl-t1",
+			"choices": []any{map[string]any{
+				"message": map[string]any{"content": "半截"}, "finish_reason": fr,
+			}},
+		})
+		if out["status"] != "incomplete" {
+			t.Errorf("finish_reason=%q status = %v, want incomplete", fr, out["status"])
+		}
+		details, _ := out["incomplete_details"].(map[string]any)
+		if details["reason"] != "max_output_tokens" {
+			t.Errorf("finish_reason=%q incomplete_details = %#v", fr, details)
+		}
+	}
+}
+
 // 无 id 的上游响应也必须拿到合法 resp_ id。
 func TestChatCompletionToResponseNoID(t *testing.T) {
 	out := chatCompletionToResponse(map[string]any{

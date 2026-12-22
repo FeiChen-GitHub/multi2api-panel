@@ -219,8 +219,16 @@ func (c *Client) ChatHeaders(req *http.Request, a *auth.Auth, clientIP string, m
 // X-CodeBuddy-Request/X-Machine-ID/X-Session-ID，均为官方 CN 不发的头。
 // 也不注入身份头族 / X-IDE-* / 会话头族 / IP 头 / 设备令牌（同上，官方 CN 不发）。
 func (c *Client) officialCNChatHeaders(req *http.Request, a *auth.Auth) {
+	c.officialCNHeaders(req, a, "text/event-stream")
+}
+
+// officialCNHeaders 官方 CN 桌面端精简 8 头集合的通用形式，accept 由调用方按端点形态给
+// （chat 流式用 text/event-stream；模型目录等 JSON GET 用 application/json）。
+// CN 区所有打 www.workbuddy.cn 的请求都复用它，避免 CommonHeaders 多带官方不发的头
+// 触发上游风控吊销会话（issue #278）。
+func (c *Client) officialCNHeaders(req *http.Request, a *auth.Auth, accept string) {
 	req.Header.Set("Content-Type", "application/json")
-	req.Header.Set("Accept", "text/event-stream")
+	req.Header.Set("Accept", accept)
 	req.Header.Set("User-Agent", c.userAgent(a))
 	if at := a.AccessTokenValue(); at != "" {
 		req.Header.Set("Authorization", "Bearer "+at)

@@ -30,6 +30,19 @@ func chatCompletionToResponse(chat map[string]any) map[string]any {
 	if msg, ok := chat["choices"].([]any); ok && len(msg) > 0 {
 		choice, _ := msg[0].(map[string]any)
 		m, _ := choice["message"].(map[string]any)
+		// T5.3/F-62 补漏（吸收 3ad7a203）：非流式 Responses 出口此前只投影
+		// content/tool_calls，聚合 completion 里的 reasoning_content 被整段丢弃，
+		// Codex CLI 等 Responses 客户端看不到任何思考过程。投影为 reasoning item
+		// 并置于 message 之前，content 用 OpenAI 规范的 reasoning_text 形态。
+		if reasoning := str(m["reasoning_content"]); reasoning != "" {
+			output = append(output, map[string]any{
+				"id":      "rs_" + id,
+				"type":    "reasoning",
+				"status":  "completed",
+				"summary": []any{},
+				"content": []any{map[string]any{"type": "reasoning_text", "text": reasoning}},
+			})
+		}
 		content := str(m["content"])
 		if content != "" {
 			output = append(output, map[string]any{
@@ -54,6 +67,12 @@ func chatCompletionToResponse(chat map[string]any) map[string]any {
 				"arguments": str(fn["arguments"]),
 				"status":    "completed",
 			})
+		}
+		// issue #280 截断语义：上游 finish_reason=="length"（含 max_tokens 同义）
+		// 不得以 completed 伪装自然结束，标 incomplete 让客户端可正确续写。
+		if fr := str(choice["finish_reason"]); fr == "length" || fr == "max_tokens" {
+			out["status"] = "incomplete"
+			out["incomplete_details"] = map[string]any{"reason": "max_output_tokens"}
 		}
 	}
 	if output == nil {

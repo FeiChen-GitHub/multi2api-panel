@@ -161,10 +161,15 @@ func IsAuthRevokedHeader(header http.Header) bool {
 // IsEdgeHTML401 判定 APISIX / openresty 边缘网关的 HTML 401 错误页
 // （`<title>401 Authorization Required</title>` + `openresty` / `Powered by APISIX`）。
 //
-// 与 TraeWorkAssistant PR #279（commit 84afd97）的 is_edge_html_401 对齐：
+// 与 TraeWorkAssistant PR #279 审查补齐（commit 668c6adf）的 is_edge_html_401 对齐：
+// 判定采用**HTML 文档特征 ∧ (网关指纹 ∨ 标准拒绝标题)** 双特征口径——
+//   - htmlDoc：`<html` 或 `<!doctype html`，排除 JSON 401 里孤立出现网关关键词；
+//   - gwFP：`openresty` 或 `apisix`，或者标准标题 `authorization required`。
+//
 // 这类 401 是**请求形态被上游风控拒绝**（多带官方不发的头 / host 与 X-Domain 不一致 /
 // UA 版本不匹配），不是账号凭证失效。必须与真实 invalid_token 区分——若判为
-// ErrAuthRevoked 会无谓轮换 refreshToken（甚至把 RT 链作废、永久禁用健康账号）。
+// ErrAuthRevoked 会无谓轮换 refreshToken（甚至把 RT 链作废、永久禁用健康账号），
+// 而把 JSON 401 误判为 ErrSoftRate 又会丢失 refresh 自愈窗口，后者代价更高。
 // 正确处置是按可重试限流（ErrSoftRate）换号/等待，根治靠对齐官方请求形态。
 // 即使响应同时带 `WWW-Authenticate: invalid_token`，边缘 HTML 401 也优先按此判定。
 func IsEdgeHTML401(status int, body string) bool {
@@ -172,10 +177,9 @@ func IsEdgeHTML401(status int, body string) bool {
 		return false
 	}
 	lower := strings.ToLower(body)
-	return strings.Contains(lower, "openresty") ||
-		strings.Contains(lower, "apisix") ||
-		strings.Contains(lower, "<html") ||
-		strings.Contains(lower, "authorization required")
+	htmlDoc := strings.Contains(lower, "<html") || strings.Contains(lower, "<!doctype html")
+	gwFP := strings.Contains(lower, "openresty") || strings.Contains(lower, "apisix")
+	return htmlDoc && (gwFP || strings.Contains(lower, "authorization required"))
 }
 
 // ClassifyWithHeader 在 Classify 基础上叠加响应头维度的鉴权失效识别。
@@ -883,12 +887,12 @@ const (
 func New() *Client {
 	tr := newTransport()
 	c := &Client{
-		HTTP:          &http.Client{Timeout: 120 * time.Second, Transport: tr},
-		ChatHTTP:      &http.Client{Timeout: 0, Transport: tr}, // 无总时长；首字节由 ResponseHeaderTimeout 管
+		HTTP:           &http.Client{Timeout: 120 * time.Second, Transport: tr},
+		ChatHTTP:       &http.Client{Timeout: 0, Transport: tr}, // 无总时长；首字节由 ResponseHeaderTimeout 管
 		ChatBaseCN:     defaultChatBaseCNCLI,
 		ChatBaseCNChat: "", // 空 = CN chat 走 defaultChatBaseCNOfficial；config cn.chat_base 装配期显式写入
 		BillingBaseCN:  "https://www.codebuddy.cn",
-		WebBaseCN:     "https://www.workbuddy.cn",
+		WebBaseCN:      "https://www.workbuddy.cn",
 		// GlobalEnabled 缺省 true（与 config global.enabled 缺省 true 一致；纯 CN 部署行为不变：
 		// CN 账号恒判 cn，global base 只在 realm=global 的账号上被使用）。
 		GlobalEnabled: true,
@@ -1615,16 +1619,52 @@ func mergeModelInfos(primary, secondary []ModelInfo) []ModelInfo {
 	return out
 }
 
+// modelsErrorDiag 目录接口非 200 时的出站身份诊断（吸收 TraeWorkAssistant
+// 80aa03aa / 37f3d30b）：401 的两类常见根因（token 失效 vs X-User-Id 用了本地池键）
+// 只看状态码无法区分，附脱敏后的出站 uid 前缀/长度、region、domain 与 base 即可定位，
+// 无需抓包。uid 绝不完整落日志；wb- 前缀显式标注为疑似本地池键。
+func modelsErrorDiag(a *auth.Auth, base string) string {
+	var uid, domain string
+	region := "cn"
+	if a != nil {
+		uid = a.UID
+		if a.IsGlobal() {
+			region = "global"
+		}
+		domain = a.DomainValue()
+	}
+	uidHint := "<空>"
+	if uid != "" {
+		if strings.HasPrefix(uid, "wb-") {
+			uidHint = uid + "(疑似本地池键，非上游 uid！)"
+		} else {
+			r := []rune(uid)
+			uidHint = fmt.Sprintf("%s…(len=%d)", string(r[:min(8, len(r))]), len(r))
+		}
+	}
+	if domain == "" {
+		domain = "<空>"
+	}
+	return fmt.Sprintf(" [出站: uid=%s region=%s domain=%s base=%s]", uidHint, region, domain, base)
+}
+
 // fetchEnterpriseModels 单路探测企业模型端点（/console/enterprises/personal/models）。
 // 解析口径：agents[cli].models 过滤 + nonChatModel 剔除 + disabled 剔除。
 func (c *Client) fetchEnterpriseModels(a *auth.Auth) ([]ModelInfo, error) {
 	// 局部变量名避开 url（本包已 import net/url，同名会造成阅读混淆）。
-	endpoint := c.chatBase(a) + "/console/enterprises/personal/models"
+	base := c.chatBase(a)
+	endpoint := base + "/console/enterprises/personal/models"
 	req, err := http.NewRequest(http.MethodGet, endpoint, nil)
 	if err != nil {
 		return nil, err
 	}
-	c.CommonHeaders(req, a) // 复用共享请求头（Origin/Referer/UA/Accept/Content-Type）
+	// CN 区与 chat 同源（www.workbuddy.cn），复用官方精简 8 头；global 沿用既有
+	// CommonHeaders（含 Origin/Referer/设备头，国际网关依赖）。
+	if a != nil && !a.IsGlobal() {
+		c.officialCNHeaders(req, a, "application/json")
+	} else {
+		c.CommonHeaders(req, a)
+	}
 	// AccessToken 加锁快照（见 auth.AccessTokenValue：keepalive 刷新在 a.mu 内改写）。
 	req.Header.Set("Authorization", "Bearer "+a.AccessTokenValue())
 	resp, err := c.HTTP.Do(req)
@@ -1638,7 +1678,8 @@ func (c *Client) fetchEnterpriseModels(a *auth.Auth) ([]ModelInfo, error) {
 		return nil, fmt.Errorf("read body: %w", err)
 	}
 	if resp.StatusCode != http.StatusOK {
-		return nil, fmt.Errorf("models api status %d: %s", resp.StatusCode, truncate(string(raw), 120))
+		return nil, fmt.Errorf("models api status %d: %s%s", resp.StatusCode,
+			truncate(string(raw), 200), modelsErrorDiag(a, base))
 	}
 	var env struct {
 		Code int `json:"code"`
@@ -1963,7 +2004,8 @@ func v3ConfigDomain(a *auth.Auth, chatBase string) string {
 // ua 为该次请求的 User-Agent；空串等价 codeBuddyIDEUA。该端点对 UA 敏感且**不同 UA 下发
 // 不同模型集合**（见 codeBuddyCLIUA 注释），global 探测据此并发两路取并集。
 func (c *Client) fetchV3ConfigModelMap(a *auth.Auth, ua string) (map[string]ModelInfo, error) {
-	req, err := http.NewRequest(http.MethodGet, c.chatBase(a)+"/v3/config", nil)
+	base := c.chatBase(a)
+	req, err := http.NewRequest(http.MethodGet, base+"/v3/config", nil)
 	if err != nil {
 		return nil, err
 	}
@@ -1992,7 +2034,8 @@ func (c *Client) fetchV3ConfigModelMap(a *auth.Auth, ua string) (map[string]Mode
 		return nil, fmt.Errorf("read body: %w", err)
 	}
 	if resp.StatusCode != http.StatusOK {
-		return nil, fmt.Errorf("v3/config status %d: %s", resp.StatusCode, truncate(string(raw), 120))
+		return nil, fmt.Errorf("v3/config status %d: %s%s", resp.StatusCode,
+			truncate(string(raw), 200), modelsErrorDiag(a, base))
 	}
 	var env struct {
 		Code int `json:"code"`
